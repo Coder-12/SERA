@@ -7,7 +7,7 @@ Purpose
 Lightweight persistence for paper/chunk/vector metadata and provenance.
 This module provides a small, robust SQLite-backed helper that records:
   - papers (paper_id, title, authors, published, pdf_url, ingested_at)
-  - chunks  (chunk_id, paper_id, chunk_index, page_start, page_end, text_preview, vector_id)
+  - chunks  (chunk_id, paper_id, chunk_index, page_start, page_end, text_preview, vector_id, full text)
   - vectors (vector_id, dim, stored_at)  # optional bookkeeping
 
 Design choices
@@ -17,7 +17,7 @@ Design choices
   with `asyncio.to_thread()` so the I/O does not block the event loop.
 - Opens a fresh DB connection per operation (cheap for SQLite, avoids cross-thread
   connection issues). Small writes are wrapped in transactions.
-- Safe DDL on init to create tables if missing.
+- Versioned, transactional initialization for fresh and legacy databases.
 - Meant for local/single-node usage (sufficient for SERA's metadata needs). For heavy
   scale production, replace with Postgres or another RDBMS.
 
@@ -25,7 +25,7 @@ Usage
 -----
 from sera.memory.metadata_db import MetadataDB
 db = MetadataDB("data/sera_metadata.db")
-db.init()  # create tables
+db.init()  # create or migrate tables
 await db.async_upsert_paper({...})
 await db.async_add_chunks([...])
 await db.close()
@@ -43,6 +43,39 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+_SCHEMA_VERSION = 1
+# Each declaration is (name, type, NOT NULL flag, primary key position).
+_LEGACY_COLUMNS = {
+    "papers": (
+        ("paper_id", "TEXT", 0, 1),
+        ("title", "TEXT", 0, 0),
+        ("authors", "TEXT", 0, 0),
+        ("published", "TEXT", 0, 0),
+        ("pdf_url", "TEXT", 0, 0),
+        ("ingested_at", "TEXT", 0, 0),
+    ),
+    "vectors": (
+        ("vector_id", "TEXT", 0, 1),
+        ("dim", "INTEGER", 0, 0),
+        ("stored_at", "TEXT", 0, 0),
+    ),
+    "chunks": (
+        ("chunk_id", "TEXT", 0, 1),
+        ("paper_id", "TEXT", 1, 0),
+        ("chunk_index", "INTEGER", 0, 0),
+        ("page_start", "INTEGER", 0, 0),
+        ("page_end", "INTEGER", 0, 0),
+        ("text_preview", "TEXT", 0, 0),
+        ("vector_id", "TEXT", 0, 0),
+        ("created_at", "TEXT", 0, 0),
+    ),
+}
+_VERSION_COLUMNS = (("id", "INTEGER", 0, 1), ("version", "INTEGER", 1, 0))
+_CHUNK_FOREIGN_KEYS = {
+    (0, "paper_id", "papers", "paper_id", "NO ACTION", "CASCADE"),
+    (0, "vector_id", "vectors", "vector_id", "NO ACTION", "NO ACTION"),
+}
 
 
 @dataclass
@@ -65,6 +98,7 @@ class ChunkRecord:
     text_preview: Optional[str]
     vector_id: Optional[str] = None
     created_at: Optional[str] = None
+    text: Optional[str] = None  # None when the full text was never recorded
 
 
 class MetadataDB:
@@ -72,7 +106,7 @@ class MetadataDB:
     Simple SQLite-backed metadata DB.
 
     Key methods (sync):
-      - init(): create tables
+      - init(): create or migrate tables
       - upsert_paper(paper: PaperRecord)
       - add_chunks(chunks: List[ChunkRecord])
       - link_vector(chunk_id: str, vector_id: str, dim: Optional[int] = None)
@@ -107,45 +141,132 @@ class MetadataDB:
     # Initialization / schema
     # -------------------------
     def init(self) -> None:
-        """
-        Create tables if they don't exist.
-        This is idempotent and safe to call multiple times.
-        """
-        sql = """
-        BEGIN;
-        CREATE TABLE IF NOT EXISTS papers (
-            paper_id TEXT PRIMARY KEY,
-            title TEXT,
-            authors TEXT,            -- JSON array
-            published TEXT,
-            pdf_url TEXT,
-            ingested_at TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS vectors (
-            vector_id TEXT PRIMARY KEY,
-            dim INTEGER,
-            stored_at TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS chunks (
-            chunk_id TEXT PRIMARY KEY,
-            paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
-            chunk_index INTEGER,
-            page_start INTEGER,
-            page_end INTEGER,
-            text_preview TEXT,
-            vector_id TEXT REFERENCES vectors(vector_id),
-            created_at TEXT
-        );
-        COMMIT;
-        """
+        """Create or migrate the schema atomically, leaving historical full text unknown."""
         conn = self._conn()
         try:
-            conn.executescript(sql)
-            logger.info("Initialized metadata DB at %s", self.db_path)
+            # Serializes version inspection and migration across initializers.
+            conn.execute("BEGIN IMMEDIATE")
+            self._initialize_schema(conn)
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
+        logger.info("Initialized metadata DB at %s", self.db_path)
+
+    @staticmethod
+    def _initialize_schema(conn: sqlite3.Connection) -> None:
+        tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
+            )
+        }
+        versioned = "schema_version" in tables
+        if versioned:
+            MetadataDB._validate_columns(conn, "schema_version", _VERSION_COLUMNS)
+            versions = conn.execute("SELECT id, version FROM schema_version").fetchall()
+            if len(versions) != 1 or versions[0]["id"] != 1:
+                raise RuntimeError("Invalid metadata schema version table")
+            version = versions[0]["version"]
+            if version != _SCHEMA_VERSION:
+                raise RuntimeError(f"Unsupported metadata schema version: {version}")
+
+        if not tables:
+            MetadataDB._create_legacy_tables(conn)
+        elif not _LEGACY_COLUMNS.keys() <= tables:
+            raise RuntimeError("Unrecognized metadata schema: missing core tables")
+
+        for table, columns in _LEGACY_COLUMNS.items():
+            if versioned and table == "chunks":
+                columns = (*columns, ("text", "TEXT", 0, 0))
+            MetadataDB._validate_columns(conn, table, columns)
+
+        foreign_keys = [
+            tuple(row)
+            for row in conn.execute(
+                'SELECT seq, "from", "table", "to", on_update, on_delete '
+                "FROM pragma_foreign_key_list('chunks')"
+            )
+        ]
+        if (
+            len(foreign_keys) != len(_CHUNK_FOREIGN_KEYS)
+            or set(foreign_keys) != _CHUNK_FOREIGN_KEYS
+        ):
+            raise RuntimeError("Unrecognized metadata schema foreign keys for table: chunks")
+
+        if not versioned:
+            # SQLite leaves existing rows NULL when adding a nullable column without a default.
+            conn.execute("ALTER TABLE chunks ADD COLUMN text TEXT")
+            conn.execute(
+                """
+                CREATE TABLE schema_version (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO schema_version (id, version) VALUES (1, ?)", (_SCHEMA_VERSION,)
+            )
+
+    @staticmethod
+    def _validate_columns(
+        conn: sqlite3.Connection, table: str, declarations: tuple[tuple[str, str, int, int], ...]
+    ) -> None:
+        actual = tuple(
+            tuple(row)
+            for row in conn.execute(
+                'SELECT name, upper(type), "notnull", pk, dflt_value, hidden '
+                "FROM pragma_table_xinfo(?) ORDER BY cid",
+                (table,),
+            )
+        )
+        # Supported columns have no explicit defaults and are all ordinary columns.
+        expected = tuple((*column, None, 0) for column in declarations)
+        if actual != expected:
+            raise RuntimeError(f"Unrecognized metadata schema columns for table: {table}")
+
+    @staticmethod
+    def _create_legacy_tables(conn: sqlite3.Connection) -> None:
+        # Fresh databases use the same base schema and migration as existing ones.
+        conn.execute(
+            """
+            CREATE TABLE papers (
+                paper_id TEXT PRIMARY KEY,
+                title TEXT,
+                authors TEXT,
+                published TEXT,
+                pdf_url TEXT,
+                ingested_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE vectors (
+                vector_id TEXT PRIMARY KEY,
+                dim INTEGER,
+                stored_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE chunks (
+                chunk_id TEXT PRIMARY KEY,
+                paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+                chunk_index INTEGER,
+                page_start INTEGER,
+                page_end INTEGER,
+                text_preview TEXT,
+                vector_id TEXT REFERENCES vectors(vector_id),
+                created_at TEXT
+            )
+            """
+        )
 
     async def async_init(self) -> None:
         await asyncio.to_thread(self.init)
@@ -233,8 +354,9 @@ class MetadataDB:
             return
         sql = """
         INSERT OR IGNORE INTO chunks
-          (chunk_id, paper_id, chunk_index, page_start, page_end, text_preview, vector_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          (chunk_id, paper_id, chunk_index, page_start, page_end,
+           text_preview, vector_id, created_at, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ;
         """
         conn = self._conn()
@@ -253,6 +375,7 @@ class MetadataDB:
                         c.text_preview,
                         c.vector_id,
                         created,
+                        getattr(c, "text", None),
                     ),
                 )
             conn.execute("COMMIT")
@@ -277,7 +400,9 @@ class MetadataDB:
         conn = self._conn()
         try:
             cur = conn.execute(
-                "SELECT chunk_id, paper_id, chunk_index, page_start, page_end, text_preview, vector_id, created_at FROM chunks WHERE paper_id = ? ORDER BY chunk_index ASC",
+                "SELECT chunk_id, paper_id, chunk_index, page_start, page_end, "
+                "text_preview, vector_id, created_at, text "
+                "FROM chunks WHERE paper_id = ? ORDER BY chunk_index ASC",
                 (paper_id,),
             )
             rows = cur.fetchall()
@@ -293,6 +418,7 @@ class MetadataDB:
                         text_preview=r["text_preview"],
                         vector_id=r["vector_id"],
                         created_at=r["created_at"],
+                        text=r["text"],
                     )
                 )
             return records
@@ -310,7 +436,8 @@ class MetadataDB:
         conn = self._conn()
         try:
             cur = conn.execute(
-                "SELECT chunk_id, paper_id, chunk_index, page_start, page_end, text_preview, vector_id, created_at FROM chunks WHERE chunk_id = ?",
+                "SELECT chunk_id, paper_id, chunk_index, page_start, page_end, "
+                "text_preview, vector_id, created_at, text FROM chunks WHERE chunk_id = ?",
                 (chunk_id,),
             )
             r = cur.fetchone()
@@ -325,6 +452,7 @@ class MetadataDB:
                 text_preview=r["text_preview"],
                 vector_id=r["vector_id"],
                 created_at=r["created_at"],
+                text=r["text"],
             )
         finally:
             conn.close()

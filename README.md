@@ -17,7 +17,7 @@ Built means implementation exists, not that production reliability or performanc
 | Ingestion orchestration | Built | Single-process asyncio, dependency injection, bounded concurrency per stage and per-paper failure results |
 | Vector adapters and SQLite metadata | Built | Chroma and JSON adapters; SQLite WAL, foreign keys and explicit per-operation transactions |
 | API health endpoint | Built | FastAPI `/health` only; not a research endpoint |
-| Corpus integrity and embedding reliability | In progress | F1–F5 below remain unresolved |
+| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2–F5 remain unresolved. |
 | Global arXiv rate limiter and ingestion benchmark | In progress | Required foundation work; no verified throughput or latency claims |
 | Research query path and LLM orchestration | Planned | Evidence retrieval, planner, code executor, critic, synthesis and checkpoint/resume |
 | Memory, on-demand ingestion and sandboxed code execution | Planned | Agent-level tools and isolated memory |
@@ -28,7 +28,7 @@ Built means implementation exists, not that production reliability or performanc
 
 | Finding | Current limitation |
 | --- | --- |
-| F1 | Chunk metadata stores only a text preview; full chunk text is not persisted. |
+| F1 | New ingestion stores full chunk text in SQLite, available through `MetadataDB.get_chunk(chunk_id).text`. Older preview-only rows return `None` for full text. |
 | F2 | A paper row alone can cause a retry to skip incomplete ingestion. Metadata linkage or persistence errors can also be logged without making the ingestion result fail. |
 | F3 | Embedding failures or count mismatches can introduce deterministic hash vectors rather than genuine model embeddings. |
 | F4 | The optional OpenAI embedding path calls a legacy API incompatible with the declared OpenAI 1.x dependency. |

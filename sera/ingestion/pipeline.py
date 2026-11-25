@@ -329,7 +329,8 @@ class IngestionPipeline:
             chunk_records = []
             for ch in chunks:
                 chunk_id = getattr(ch, "chunk_id", None) or str(uuid.uuid4())
-                preview = self._safe_preview(getattr(ch, "text", "") or "", self._preview_chars)
+                text = getattr(ch, "text", None)
+                preview = self._safe_preview(text or "", self._preview_chars)
                 # page_start/page_end not all chunkers will provide them; try reasonable defaults
                 page_start = getattr(ch, "page_start", None)
                 page_end = getattr(ch, "page_end", None)
@@ -340,6 +341,7 @@ class IngestionPipeline:
                     "page_start": page_start,
                     "page_end": page_end,
                     "text_preview": preview,
+                    "text": text,
                     "vector_id": None,
                 }
                 chunk_records.append(chunk_rec)
@@ -393,6 +395,7 @@ class IngestionPipeline:
                                 page_start=cr["page_start"],
                                 page_end=cr["page_end"],
                                 text_preview=cr["text_preview"],
+                                text=cr["text"],
                                 vector_id=None,
                             )
                         )
@@ -409,6 +412,7 @@ class IngestionPipeline:
                             "page_start": cr["page_start"],
                             "page_end": cr["page_end"],
                             "text_preview": cr["text_preview"],
+                            "text": cr["text"],
                             "vector_id": None,
                             "created_at": None,  # <-- FIX: required
                         }
