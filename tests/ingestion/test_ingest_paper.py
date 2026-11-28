@@ -149,12 +149,20 @@ async def test_force_ingest_overwrites(agent, temp_db, temp_vector_store):
     meta = FakePaperMeta("paperZ")
 
     res1 = await agent.ingest_paper(meta, force=False)
+    assert res1.success and res1.vector_ids
+    first_chunks = {r.chunk_id for r in temp_db.get_chunks_by_paper("paperZ")}
     first_count = temp_vector_store.count()
 
     # Force re-ingest → new embeddings
     res2 = await agent.ingest_paper(meta, force=True)
     assert res2.success
-    assert temp_vector_store.count() > first_count
+    assert temp_vector_store.count() == first_count == res2.n_vectors
+    assert set(res2.vector_ids).isdisjoint(res1.vector_ids)
+    assert all(temp_vector_store.get_metadata(vid) is None for vid in res1.vector_ids)
+    chunks = temp_db.get_chunks_by_paper("paperZ")
+    assert first_chunks.isdisjoint(chunk.chunk_id for chunk in chunks)
+    assert {chunk.vector_id for chunk in chunks} == set(res2.vector_ids)
+    assert temp_db.find_paper("paperZ").status == "complete"
 
 
 @pytest.mark.asyncio
@@ -191,6 +199,11 @@ async def test_failure_in_chunker(agent, temp_db, temp_vector_store, monkeypatch
 @pytest.mark.asyncio
 async def test_failure_in_vector_store(agent, temp_db, temp_vector_store, monkeypatch):
     class BadVectorStore:
+        paper_vectors = staticmethod(temp_vector_store.paper_vectors)
+        require_ingestion_persistence = staticmethod(
+            temp_vector_store.require_ingestion_persistence
+        )
+
         def add_documents(self, vectors, metadatas):
             raise RuntimeError("vector insert error")
 

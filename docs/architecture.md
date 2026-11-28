@@ -17,11 +17,11 @@ The ingestion pipeline is dependency-injected and uses single-process asyncio wi
 | --- | --- | --- |
 | arXiv retrieval | `sera/ingestion/arxiv_retriever.py` | Implemented retrieval client; global rate limiter required |
 | PDF download, parse, chunk | `sera/services/pdf_downloader.py`, `sera/parsers/pdf_parser.py`, `sera/utils/chunker.py` | Implemented |
-| Ingestion and embeddings | `sera/ingestion/pipeline.py`, `sera/embeddings/embedder.py` | Full chunk text stored in SQLite for new ingestion. F2–F5 repairs required. |
-| Metadata and vector adapters | `sera/memory/metadata_db.py`, `sera/memory/chroma_adapter.py`, `sera/memory/simple_adapter.py` | Implemented; corpus integrity and durable linkage not established |
+| Ingestion and embeddings | `sera/ingestion/pipeline.py`, `sera/embeddings/embedder.py` | Full chunk text stored in SQLite for new ingestion. F3–F5 repairs required. |
+| Metadata and vector adapters | `sera/memory/metadata_db.py`, `sera/memory/chroma_adapter.py`, `sera/memory/simple_adapter.py` | Process-restart recovery verified with disposable JSON and local Chroma stores. Corpus integrity remains open. |
 | API and orchestrator | `sera/api/api_server.py`, `sera/orchestrator/langgraph_dag.py` | Health endpoint implemented; research orchestration planned |
 
-Metadata schema version 1 stores full text for newly ingested chunks. Legacy preview-only rows retain their previews and have unknown full text. The corpus still lacks reliable interrupted-ingestion recovery, fail-closed embedding behavior and enforced embedding provenance. The legacy OpenAI path also requires repair or removal. See [README limitations](../README.md#known-foundation-limitations) and §13 Phase 0.3 of the design. SQLite per-operation transactions do not establish atomicity across SQLite and the vector store.
+Metadata schema version 1 stores full text for newly ingested chunks. Legacy preview-only rows retain their previews and have unknown full text. Schema version 2 tracks pending and complete papers. Pending retries clear paper-scoped vector state before rebuilding. Fail-closed embedding behavior and enforced embedding provenance remain open. The legacy OpenAI path also requires repair or removal. See [README limitations](../README.md#known-foundation-limitations) and §13 Phase 0.3 of the design. SQLite per-operation transactions do not establish atomicity across SQLite and the vector store. Ingestion checks persistent-backend capability before writing. Completion separately checks the persisted vector and link state. The historical shared catalog requires an explicit ownership decision before migration or rebuild.
 
 ## Approved target architecture
 

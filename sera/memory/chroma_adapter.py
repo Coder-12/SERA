@@ -22,6 +22,8 @@ from __future__ import annotations
 import logging
 import math
 import time
+import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -67,6 +69,8 @@ class ChromaAdapter(VectorStoreAdapter):
         Number of retry attempts on transient Chroma client errors.
     retry_backoff : float
         Base backoff seconds for retries (exponential).
+    persist_path : str | Path | None
+        Local persistent collection directory required for ingestion completion.
     """
 
     def __init__(
@@ -76,6 +80,8 @@ class ChromaAdapter(VectorStoreAdapter):
         batch_size: int = 256,
         retry_attempts: int = 3,
         retry_backoff: float = 1.0,
+        *,
+        persist_path: str | Path | None = None,
     ):
         if not _HAS_CHROMA:
             raise RuntimeError(
@@ -86,6 +92,7 @@ class ChromaAdapter(VectorStoreAdapter):
             settings, "chroma_collection", "sera-research"
         )
         self.chroma_api_url = chroma_api_url or getattr(settings, "chroma_api_url", None)
+        self.persist_path = persist_path
         self.batch_size = int(batch_size)
         self.retry_attempts = int(retry_attempts)
         self.retry_backoff = float(retry_backoff)
@@ -104,6 +111,9 @@ class ChromaAdapter(VectorStoreAdapter):
         """Create a chromadb client (in-process or REST depending on config)."""
         if not _HAS_CHROMA:
             raise RuntimeError("chromadb not installed")
+
+        if self.persist_path is not None:
+            return chromadb.PersistentClient(path=str(self.persist_path))
 
         if self.chroma_api_url:
             # Attempt to instantiate a REST client using provided URL
@@ -241,7 +251,7 @@ class ChromaAdapter(VectorStoreAdapter):
             batch_vecs = vectors[idx : idx + self.batch_size]
             batch_meta = metadatas[idx : idx + self.batch_size]
             # generate stable ids for batch
-            batch_ids = [f"sera-{int(time.time()*1000)}-{i}-{idx}" for i in range(len(batch_vecs))]
+            batch_ids = [str(uuid.uuid4()) for _ in batch_vecs]
 
             def _add_batch():
                 # Use collection.add() expecting arguments: ids, metadatas, embeddings (and optional documents)
@@ -402,31 +412,28 @@ class ChromaAdapter(VectorStoreAdapter):
         if not ids:
             return
         try:
-            # newer API might be delete(ids=[...])
-            try:
-                self._with_retries(self._collection.delete, ids=ids)
-            except TypeError:
-                # older version may need where clause; fallback to id-by-id deletion
-                for _id in ids:
-                    try:
-                        self._with_retries(self._collection.delete, ids=[_id])
-                    except Exception:
-                        logger.warning("Failed to delete id %s", _id)
+            self._with_retries(self._collection.delete, ids=ids)
         except Exception as exc:
-            logger.exception("Failed to delete ids from Chroma: %s", exc)
             raise VectorStoreError(f"Failed to delete ids: {exc}") from exc
 
+    def paper_vectors(self, paper_id: str) -> dict[str, str]:
+        result = self._with_retries(
+            self._collection.get, where={"paper_id": paper_id}, include=["metadatas"]
+        )
+        return {
+            vector_id: metadata["chunk_id"]
+            for vector_id, metadata in zip(result["ids"], result["metadatas"], strict=True)
+        }
+
+    def require_ingestion_persistence(self) -> None:
+        """Certify only the explicitly selected local persistent client."""
+        if self.persist_path is None or not self._client.get_settings().is_persistent:
+            raise VectorStoreError("Ingestion requires a local persistent Chroma client")
+
     def persist(self) -> None:
-        """Persist chroma store if client supports it."""
-        try:
-            if hasattr(self._client, "persist"):
-                self._with_retries(self._client.persist)
-            else:
-                # some chroma versions don't expose persist; attempt to flush via collection.persist if present
-                if hasattr(self._collection, "persist"):
-                    self._with_retries(self._collection.persist)
-        except Exception as exc:
-            logger.warning("Chroma persist failed (non-fatal): %s", exc)
+        """Acknowledge writes only for the local persistent Chroma client."""
+        self.require_ingestion_persistence()
+        # Chroma 1.1.1 PersistentClient automatically persists acknowledged writes.
 
     def close(self) -> None:
         """Close the chroma client cleanly."""

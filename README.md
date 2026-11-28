@@ -17,7 +17,7 @@ Built means implementation exists, not that production reliability or performanc
 | Ingestion orchestration | Built | Single-process asyncio, dependency injection, bounded concurrency per stage and per-paper failure results |
 | Vector adapters and SQLite metadata | Built | Chroma and JSON adapters; SQLite WAL, foreign keys and explicit per-operation transactions |
 | API health endpoint | Built | FastAPI `/health` only; not a research endpoint |
-| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2–F5 remain unresolved. |
+| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2 recovers pending ingestion. F3–F5 remain unresolved. |
 | Global arXiv rate limiter and ingestion benchmark | In progress | Required foundation work; no verified throughput or latency claims |
 | Research query path and LLM orchestration | Planned | Evidence retrieval, planner, code executor, critic, synthesis and checkpoint/resume |
 | Memory, on-demand ingestion and sandboxed code execution | Planned | Agent-level tools and isolated memory |
@@ -29,12 +29,12 @@ Built means implementation exists, not that production reliability or performanc
 | Finding | Current limitation |
 | --- | --- |
 | F1 | New ingestion stores full chunk text in SQLite, available through `MetadataDB.get_chunk(chunk_id).text`. Older preview-only rows return `None` for full text. |
-| F2 | A paper row alone can cause a retry to skip incomplete ingestion. Metadata linkage or persistence errors can also be logged without making the ingestion result fail. |
+| F2 | Pending ingestion is retried within the same metadata and persistent vector-store pair. Force replaces a paper's previous set. The protocol covers process interruption in the single-event-loop ingestion model. |
 | F3 | Embedding failures or count mismatches can introduce deterministic hash vectors rather than genuine model embeddings. |
 | F4 | The optional OpenAI embedding path calls a legacy API incompatible with the declared OpenAI 1.x dependency. |
 | F5 | Vector stores have no enforced embedding-model provenance; dimension checks alone do not prevent mixed-model vectors. |
 
-The foundation repairs are required before corpus construction for evaluation or agent-layer implementation. Do not treat an ingestion-success result as proof of searchable, correctly linked, durable vectors at this baseline.
+Completion verifies chunk/vector links and acknowledged persistence in the configured store pair. Corpus construction for evaluation still depends on the remaining foundation repairs, including embedding correctness and provenance.
 
 ## Install
 
@@ -103,4 +103,6 @@ The CI badge reports the remote main branch, not the result of tests in a local 
 
 The downloader starts a fresh request after an interrupted download, validates the PDF header (not a checksum), and moves the validated temporary file to its final path. This does not establish power-loss recovery for the whole ingestion pipeline.
 
-The CLI writes PDFs, JSON vectors and SQLite metadata under `data/`, which is ignored by Git. The default Chroma client is in-process; durable Chroma storage is not established by this configuration. See the [architecture](docs/architecture.md) (current implementation and approved target), [design and execution plan](docs/design_doc.md) and [MIT license](LICENSE).
+The CLI uses dedicated persistent pairs under `data/sera-chroma/` and `data/sera-json/`. Each directory holds a metadata catalog and its matching vector store. Use one shared adapter instance per catalog within the ingestion process. An incomplete pair is rejected for operator review.
+
+The historical shared `data/sera_metadata.db` cannot be attributed automatically to either JSON or Chroma. The current CLI leaves that catalog and historical vector paths alone. Reusing historical data requires explicit authorization for an ownership-aware migration or rebuild. See the [architecture](docs/architecture.md), [design and execution plan](docs/design_doc.md) and [MIT license](LICENSE).

@@ -38,13 +38,13 @@ def legacy_path(tmp_path):
     return path
 
 
-def test_fresh_database_starts_at_version_one(tmp_path):
+def test_fresh_database_starts_at_version_two(tmp_path):
     path = tmp_path / "new.sqlite"
     db = MetadataDB(path)
     db.init()
 
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(1,)]
+        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
         text_column = next(
             row for row in conn.execute("PRAGMA table_info(chunks)") if row[1] == "text"
         )
@@ -60,8 +60,8 @@ def test_legacy_migration_preserves_rows_and_can_be_repeated(legacy_path):
     reopened = MetadataDB(legacy_path)
     reopened.init()
     with closing(sqlite3.connect(legacy_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(1,)]
-        assert conn.execute("SELECT * FROM papers").fetchall() == [LEGACY_PAPER]
+        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
+        assert conn.execute("SELECT * FROM papers").fetchall() == [(*LEGACY_PAPER, "pending")]
         assert conn.execute("SELECT * FROM vectors").fetchall() == [LEGACY_VECTOR]
         assert conn.execute("SELECT * FROM chunks").fetchall() == [(*LEGACY_CHUNK, None)]
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

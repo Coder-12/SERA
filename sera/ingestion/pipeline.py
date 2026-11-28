@@ -51,8 +51,11 @@ except Exception:
 
 
 from sera.configs.config import settings
+from sera.memory.metadata_db import PaperRecord
 
 logger = logging.getLogger(__name__)
+# Active attempts only. All supported callers share the ingestion event loop.
+_PAPER_LOCKS: dict[tuple[object, object, str], tuple[asyncio.Lock, int]] = {}
 
 
 # -------------------------
@@ -243,22 +246,48 @@ class IngestionPipeline:
             or getattr(paper_meta, "id", None)
             or str(uuid.uuid4())
         )
+        # A catalog path identifies the same paper across pipeline instances.
+        path = getattr(self.metadata_db, "db_path", None)
+        catalog = path.resolve() if path is not None else id(self.metadata_db)
+        key = (asyncio.get_running_loop(), catalog, pid)
+        lock, users = _PAPER_LOCKS.get(key, (asyncio.Lock(), 0))
+        _PAPER_LOCKS[key] = (lock, users + 1)
+        try:
+            async with lock:
+                work = asyncio.create_task(self._ingest_paper(paper_meta, pid, force, start_time))
+                try:
+                    return await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    # A cancelled await does not stop a running storage thread. Drain the
+                    # attempt before releasing the lock, including repeated cancellation.
+                    while not work.done():
+                        try:
+                            await asyncio.shield(work)
+                        except asyncio.CancelledError:
+                            continue
+                    work.result()
+                    raise
+        finally:
+            _, users = _PAPER_LOCKS[key]
+            if users == 1:
+                del _PAPER_LOCKS[key]
+            else:
+                _PAPER_LOCKS[key] = (lock, users - 1)
+
+    async def _ingest_paper(
+        self, paper_meta: PaperMeta, pid: str, force: bool, start_time: float
+    ) -> PaperIngestResult:
         title = getattr(paper_meta, "title", None)
         result = PaperIngestResult(paper_id=pid, title=title)
 
         logger.info("Starting ingestion for paper_id=%s title=%s", pid, title)
 
         try:
-            # 0) Idempotency check using metadata DB
-            try:
-                existing = await asyncio.to_thread(self.metadata_db.find_paper, pid)
-            except Exception:
-                existing = None
-            if existing and not force:
-                msg = f"Paper {pid} already ingested; skipping (force=False)"
-                logger.info(msg)
+            self.vector_store.require_ingestion_persistence()
+            existing = await asyncio.to_thread(self.metadata_db.find_paper, pid)
+            if existing and existing.status == "complete" and not force:
                 result.success = True
-                result.message = msg
+                result.message = f"Paper {pid} already ingested; skipping (force=False)"
                 return result
 
             # 1) Download PDF (bounded concurrency)
@@ -271,6 +300,29 @@ class IngestionPipeline:
                 result.message = msg
                 result.errors.append(msg)
                 return result
+
+            paper_record = getattr(self.metadata_db, "PaperRecord", PaperRecord)
+            await asyncio.to_thread(
+                self.metadata_db.upsert_paper,
+                paper_record(
+                    paper_id=pid,
+                    title=title or "",
+                    authors=getattr(paper_meta, "authors", []) or [],
+                    published=getattr(paper_meta, "published", None),
+                    pdf_url=pdf_url,
+                ),
+            )
+            stale = await asyncio.to_thread(self.vector_store.paper_vectors, pid)
+            if stale:
+                await asyncio.to_thread(self.metadata_db.verify_cleanup_scope, pid, list(stale))
+                await asyncio.to_thread(self.vector_store.delete_by_id, list(stale))
+            # Persist even if no IDs were found. An earlier delete may have failed
+            # to persist, leaving the same process with an empty in-memory store.
+            if existing or stale:
+                await asyncio.to_thread(self.vector_store.persist)
+                if await asyncio.to_thread(self.vector_store.paper_vectors, pid):
+                    raise RuntimeError(f"Vector cleanup did not remove all vectors for {pid}")
+                await asyncio.to_thread(self.metadata_db.clear_paper_chunks, pid)
 
             async with self.download_sem:
                 try:
@@ -346,82 +398,50 @@ class IngestionPipeline:
                 }
                 chunk_records.append(chunk_rec)
 
-            # Upsert paper record first
-            try:
-                paper_record = getattr(self.metadata_db, "PaperRecord", None)
-                # If MetadataDB exposes dataclass, use it; else call upsert with dict
-                if paper_record:
-                    pr = paper_record(
-                        paper_id=pid,
-                        title=title or "",
-                        authors=getattr(paper_meta, "authors", []) or [],
-                        published=getattr(paper_meta, "published", None),
-                        pdf_url=pdf_url,
-                    )
-                    await asyncio.to_thread(self.metadata_db.upsert_paper, pr)
-                else:
-                    # fallback: call upsert_paper with manual constructed PaperRecord-like object
-                    await asyncio.to_thread(
-                        self.metadata_db.upsert_paper,
-                        type(
-                            "P",
-                            (),
-                            {
-                                "paper_id": pid,
-                                "title": title or "",
-                                "authors": getattr(paper_meta, "authors", []) or [],
-                                "published": getattr(paper_meta, "published", None),
-                                "pdf_url": pdf_url,
-                                "ingested_at": None,
-                            },
-                        ),
-                    )
-            except Exception as exc:
-                logger.exception("Failed to upsert paper metadata for %s: %s", pid, exc)
-                # non-fatal; continue
-
-            # Add chunk rows (idempotent insert)
-            try:
-                # prepare ChunkRecord dataclass instances if available; otherwise use dicts and let metadata_db adapt
-                chunk_dataclass = getattr(self.metadata_db, "ChunkRecord", None)
-                if chunk_dataclass:
-                    chunk_objs = []
-                    for cr in chunk_records:
-                        chunk_objs.append(
-                            chunk_dataclass(
-                                chunk_id=cr["chunk_id"],
-                                paper_id=cr["paper_id"],
-                                chunk_index=cr["chunk_index"],
-                                page_start=cr["page_start"],
-                                page_end=cr["page_end"],
-                                text_preview=cr["text_preview"],
-                                text=cr["text"],
-                                vector_id=None,
-                            )
+            # prepare ChunkRecord dataclass instances if available; otherwise use dicts and let metadata_db adapt
+            chunk_dataclass = getattr(self.metadata_db, "ChunkRecord", None)
+            if chunk_dataclass:
+                chunk_objs = []
+                for cr in chunk_records:
+                    chunk_objs.append(
+                        chunk_dataclass(
+                            chunk_id=cr["chunk_id"],
+                            paper_id=cr["paper_id"],
+                            chunk_index=cr["chunk_index"],
+                            page_start=cr["page_start"],
+                            page_end=cr["page_end"],
+                            text_preview=cr["text_preview"],
+                            text=cr["text"],
+                            vector_id=None,
                         )
-                    await asyncio.to_thread(self.metadata_db.add_chunks, chunk_objs)
-                else:
-                    # fallback: call add_chunks with list of lightweight objects/dicts
-                    # fallback: ensure chunk object has all attributes MetadataDB expects
-                    chunk_objs = []
-                    for cr in chunk_records:
-                        fields = {
-                            "chunk_id": cr["chunk_id"],
-                            "paper_id": cr["paper_id"],
-                            "chunk_index": cr["chunk_index"],
-                            "page_start": cr["page_start"],
-                            "page_end": cr["page_end"],
-                            "text_preview": cr["text_preview"],
-                            "text": cr["text"],
-                            "vector_id": None,
-                            "created_at": None,  # <-- FIX: required
-                        }
-                        obj = type("C", (), fields)
-                        chunk_objs.append(obj)
-                    await asyncio.to_thread(self.metadata_db.add_chunks, chunk_objs)
-            except Exception as exc:
-                logger.exception("Failed to add chunk records for %s: %s", pid, exc)
-                # continue even if chunk metadata insertion fails
+                    )
+                await asyncio.to_thread(self.metadata_db.add_chunks, chunk_objs)
+            else:
+                # fallback: call add_chunks with list of lightweight objects/dicts
+                # fallback: ensure chunk object has all attributes MetadataDB expects
+                chunk_objs = []
+                for cr in chunk_records:
+                    fields = {
+                        "chunk_id": cr["chunk_id"],
+                        "paper_id": cr["paper_id"],
+                        "chunk_index": cr["chunk_index"],
+                        "page_start": cr["page_start"],
+                        "page_end": cr["page_end"],
+                        "text_preview": cr["text_preview"],
+                        "text": cr["text"],
+                        "vector_id": None,
+                        "created_at": None,  # <-- FIX: required
+                    }
+                    obj = type("C", (), fields)
+                    chunk_objs.append(obj)
+                await asyncio.to_thread(self.metadata_db.add_chunks, chunk_objs)
+
+            chunk_ids = [record["chunk_id"] for record in chunk_records]
+            reserved = await asyncio.to_thread(self.metadata_db.get_chunks_by_paper, pid)
+            if len(chunk_ids) != len(set(chunk_ids)) or {c.chunk_id for c in reserved} != set(
+                chunk_ids
+            ):
+                raise RuntimeError(f"Expected chunk IDs were not reserved for paper {pid}")
 
             # 5) Embedding (bounded concurrency)
             texts = [getattr(ch, "text", "") or "" for ch in chunks]
@@ -485,42 +505,30 @@ class IngestionPipeline:
                     self.vector_store.add_documents, embeddings, metadatas
                 )
                 vector_ids = list(added_ids or [])
-                result.n_vectors = len(vector_ids)
             except Exception as exc:
                 logger.exception("Vector store insertion failed for %s: %s", pid, exc)
                 result.success = False
                 result.message = f"Vector store insertion failed: {exc}"
                 result.errors.append(str(exc))
-                # continue to try linking partial ids if any
-                # if no vector ids, return failure
-                if not vector_ids:
-                    return result
+                return result
 
-            # 7) Link vector ids to chunk records in metadata DB
-            try:
-                # zipped mapping: chunk_records -> vector_ids
-                for cr, vid in zip(chunk_records, vector_ids):
-                    chunk_id = cr["chunk_id"]
-                    # metadata_db.link_vector(chunk_id, vector_id, dim) — call in thread
-                    try:
-                        await asyncio.to_thread(
-                            self.metadata_db.link_vector,
-                            chunk_id,
-                            vid,
-                            len(embeddings[0]) if embeddings else None,
-                        )
-                    except Exception:
-                        logger.exception("Failed to link vector %s -> chunk %s", vid, chunk_id)
-                        # continue linking other vectors
-            except Exception:
-                logger.exception("Failed during linking vectors to metadata for %s", pid)
+            if len(vector_ids) != len(chunk_ids) or len(set(vector_ids)) != len(vector_ids):
+                raise RuntimeError(
+                    f"Vector insertion returned incomplete or duplicate IDs for {pid}"
+                )
+            expected = dict(zip(vector_ids, chunk_ids, strict=True))
+            if await asyncio.to_thread(self.vector_store.paper_vectors, pid) != expected:
+                raise RuntimeError(f"Stored vector IDs do not align with chunks for {pid}")
 
-            # 8) Persist vector store and finish
-            try:
-                await asyncio.to_thread(self.vector_store.persist)
-            except Exception:
-                logger.exception("Vector store persist failed for %s", pid)
+            links = dict(zip(chunk_ids, vector_ids, strict=True))
+            for chunk_id, vector_id in links.items():
+                await asyncio.to_thread(
+                    self.metadata_db.link_vector, chunk_id, vector_id, len(embeddings[0])
+                )
+            await asyncio.to_thread(self.vector_store.persist)
+            await asyncio.to_thread(self.metadata_db.mark_complete, pid, links)
 
+            result.n_vectors = len(vector_ids)
             result.success = True
             result.message = "Ingestion completed"
             result.vector_ids = vector_ids

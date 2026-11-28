@@ -44,7 +44,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 # Each declaration is (name, type, NOT NULL flag, primary key position).
 _LEGACY_COLUMNS = {
     "papers": (
@@ -86,6 +86,7 @@ class PaperRecord:
     published: Optional[str]
     pdf_url: Optional[str]
     ingested_at: Optional[str] = None  # ISO timestamp
+    status: str = "pending"
 
 
 @dataclass
@@ -164,14 +165,14 @@ class MetadataDB:
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
             )
         }
-        versioned = "schema_version" in tables
-        if versioned:
+        version = 0
+        if "schema_version" in tables:
             MetadataDB._validate_columns(conn, "schema_version", _VERSION_COLUMNS)
             versions = conn.execute("SELECT id, version FROM schema_version").fetchall()
             if len(versions) != 1 or versions[0]["id"] != 1:
                 raise RuntimeError("Invalid metadata schema version table")
             version = versions[0]["version"]
-            if version != _SCHEMA_VERSION:
+            if version not in (1, _SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported metadata schema version: {version}")
 
         if not tables:
@@ -180,8 +181,10 @@ class MetadataDB:
             raise RuntimeError("Unrecognized metadata schema: missing core tables")
 
         for table, columns in _LEGACY_COLUMNS.items():
-            if versioned and table == "chunks":
+            if version >= 1 and table == "chunks":
                 columns = (*columns, ("text", "TEXT", 0, 0))
+            if version == 2 and table == "papers":
+                columns = (*columns, ("status", "TEXT", 1, 0))
             MetadataDB._validate_columns(conn, table, columns)
 
         foreign_keys = [
@@ -197,7 +200,7 @@ class MetadataDB:
         ):
             raise RuntimeError("Unrecognized metadata schema foreign keys for table: chunks")
 
-        if not versioned:
+        if version == 0:
             # SQLite leaves existing rows NULL when adding a nullable column without a default.
             conn.execute("ALTER TABLE chunks ADD COLUMN text TEXT")
             conn.execute(
@@ -208,9 +211,14 @@ class MetadataDB:
                 )
                 """
             )
+            conn.execute("INSERT INTO schema_version (id, version) VALUES (1, 1)")
+
+        if version < 2:
             conn.execute(
-                "INSERT INTO schema_version (id, version) VALUES (1, ?)", (_SCHEMA_VERSION,)
+                "ALTER TABLE papers ADD COLUMN status TEXT NOT NULL DEFAULT 'pending' "
+                "CHECK (status IN ('pending', 'complete'))"
             )
+            conn.execute("UPDATE schema_version SET version = ? WHERE id = 1", (_SCHEMA_VERSION,))
 
     @staticmethod
     def _validate_columns(
@@ -224,8 +232,9 @@ class MetadataDB:
                 (table,),
             )
         )
-        # Supported columns have no explicit defaults and are all ordinary columns.
-        expected = tuple((*column, None, 0) for column in declarations)
+        expected = tuple(
+            (*column, "'pending'" if column[0] == "status" else None, 0) for column in declarations
+        )
         if actual != expected:
             raise RuntimeError(f"Unrecognized metadata schema columns for table: {table}")
 
@@ -289,7 +298,8 @@ class MetadataDB:
             authors=excluded.authors,
             published=excluded.published,
             pdf_url=excluded.pdf_url,
-            ingested_at=excluded.ingested_at
+            ingested_at=excluded.ingested_at,
+            status='pending'
         ;
         """
         conn = self._conn()
@@ -322,7 +332,7 @@ class MetadataDB:
         conn = self._conn()
         try:
             cur = conn.execute(
-                "SELECT paper_id, title, authors, published, pdf_url, ingested_at FROM papers WHERE paper_id = ?",
+                "SELECT paper_id, title, authors, published, pdf_url, ingested_at, status FROM papers WHERE paper_id = ?",
                 (paper_id,),
             )
             row = cur.fetchone()
@@ -335,12 +345,67 @@ class MetadataDB:
                 published=row["published"],
                 pdf_url=row["pdf_url"],
                 ingested_at=row["ingested_at"],
+                status=row["status"],
             )
         finally:
             conn.close()
 
     async def async_find_paper(self, paper_id: str) -> Optional[PaperRecord]:
         return await asyncio.to_thread(self.find_paper, paper_id)
+
+    def verify_cleanup_scope(self, paper_id: str, vector_ids: list[str]) -> None:
+        """Refuse to delete a vector that another paper still references."""
+        conn = self._conn()
+        try:
+            for vector_id in vector_ids:
+                if conn.execute(
+                    "SELECT 1 FROM chunks WHERE vector_id = ? AND paper_id != ? LIMIT 1",
+                    (vector_id, paper_id),
+                ).fetchone():
+                    raise RuntimeError(f"Vector {vector_id} is linked to another paper")
+        finally:
+            conn.close()
+
+    def clear_paper_chunks(self, paper_id: str) -> None:
+        """Discard retry bookkeeping after the vector store confirms durable cleanup."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            vector_ids = conn.execute(
+                "SELECT vector_id FROM chunks WHERE paper_id = ? AND vector_id IS NOT NULL",
+                (paper_id,),
+            ).fetchall()
+            conn.execute("DELETE FROM chunks WHERE paper_id = ?", (paper_id,))
+            conn.executemany(
+                "DELETE FROM vectors WHERE vector_id = ? "
+                "AND NOT EXISTS (SELECT 1 FROM chunks WHERE vector_id = vectors.vector_id)",
+                vector_ids,
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()  # Uncommitted work rolls back on close.
+
+    def mark_complete(self, paper_id: str, links: dict[str, str]) -> None:
+        """Commit completion only if every expected chunk has its expected link."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            actual = dict(
+                conn.execute(
+                    "SELECT chunk_id, vector_id FROM chunks WHERE paper_id = ?", (paper_id,)
+                ).fetchall()
+            )
+            if not links or actual != links:
+                raise RuntimeError(f"Chunk links do not match for paper {paper_id}")
+            changed = conn.execute(
+                "UPDATE papers SET status = 'complete' WHERE paper_id = ? AND status = 'pending'",
+                (paper_id,),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError(f"Paper {paper_id} is not pending")
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
 
     # -------------------------
     # Chunk operations
@@ -475,9 +540,11 @@ class MetadataDB:
                 "INSERT OR IGNORE INTO vectors (vector_id, dim, stored_at) VALUES (?, ?, ?)",
                 (vector_id, dim, now),
             )
-            conn.execute(
+            linked = conn.execute(
                 "UPDATE chunks SET vector_id = ? WHERE chunk_id = ?", (vector_id, chunk_id)
-            )
+            ).rowcount
+            if linked != 1:
+                raise RuntimeError(f"Chunk {chunk_id} is missing")
             conn.execute("COMMIT")
             logger.debug("Linked vector %s -> chunk %s", vector_id, chunk_id)
         except Exception:

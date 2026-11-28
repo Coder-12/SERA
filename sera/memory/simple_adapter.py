@@ -97,9 +97,10 @@ class SimpleVectorAdapter(VectorStoreAdapter):
             logger.info("Loaded %d vectors from %s", len(self._entries), self.storage_path)
         except Exception as exc:
             logger.exception("Failed to load SimpleVectorAdapter storage: %s", exc)
-            # start fresh if corrupt
-            self._entries = []
-            self._dim = None
+            raise
+
+    def require_ingestion_persistence(self) -> None:
+        """JSON supports explicit persistence even when autosave is disabled."""
 
     def persist(self) -> None:
         """Write current store to disk atomically."""
@@ -222,6 +223,14 @@ class SimpleVectorAdapter(VectorStoreAdapter):
                 self._dirty = True
                 if self.autosave:
                     self.persist()
+
+    def paper_vectors(self, paper_id: str) -> dict[str, str]:
+        with self._lock:
+            return {
+                entry.id: entry.metadata["chunk_id"]
+                for entry in self._entries
+                if entry.metadata.get("paper_id") == paper_id
+            }
 
     def count(self) -> int:
         with self._lock:

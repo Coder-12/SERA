@@ -25,13 +25,11 @@ import time
 from pathlib import Path
 
 # --- SERA Core Imports ---
+from sera.cli.storage import open_ingestion_storage
 from sera.configs.config import settings
 from sera.embeddings.embedder import Embedder, EmbedderConfig
 from sera.ingestion.arxiv_retriever import ArxivRetriever
 from sera.ingestion.pipeline import IngestionPipeline
-from sera.memory.chroma_adapter import ChromaAdapter
-from sera.memory.metadata_db import MetadataDB
-from sera.memory.simple_adapter import SimpleVectorAdapter
 from sera.parsers.pdf_parser import PDFParser
 from sera.services.pdf_downloader import PDFDownloader
 from sera.utils.chunker import Chunker
@@ -96,6 +94,7 @@ async def main():
     # -------------------------
     # Initialize components
     # -------------------------
+    metadata_db, vector_store = open_ingestion_storage(args.adapter)
     retriever = ArxivRetriever(base_url=settings.arxiv_api_base)
     downloader = PDFDownloader(base_dir=Path("data/papers"))
     parser_obj = PDFParser()
@@ -111,16 +110,6 @@ async def main():
             batch_size=int(getattr(settings, "embed_batch_size", 32)),
         )
     )
-    if args.adapter == "chroma":
-        try:
-            vector_store = ChromaAdapter(collection_name="sera-research")
-        except Exception:
-            logging.warning("Chroma not available, falling back to SimpleVectorAdapter")
-            vector_store = SimpleVectorAdapter("data/simple_vectors.json")
-    else:
-        vector_store = SimpleVectorAdapter("data/simple_vectors.json")
-    metadata_db = MetadataDB("data/sera_metadata.db")
-    metadata_db.init()
 
     agent = IngestionPipeline(
         retriever=retriever,

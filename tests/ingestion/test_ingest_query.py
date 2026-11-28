@@ -108,6 +108,16 @@ class MockVectorStore:
             ids.append(vid)
         return ids
 
+    def paper_vectors(self, paper_id):
+        return {
+            entry["id"]: entry["metadata"]["chunk_id"]
+            for entry in self.data
+            if entry["metadata"]["paper_id"] == paper_id
+        }
+
+    def require_ingestion_persistence(self):
+        pass
+
     def persist(self):
         self.persist_called = True
 
@@ -127,6 +137,13 @@ class MockMetadataDB:
 
     def upsert_paper(self, paper_record):
         self.papers[paper_record.paper_id] = paper_record
+
+    def get_chunks_by_paper(self, pid):
+        return [chunk for chunk in self.chunks.values() if chunk.paper_id == pid]
+
+    def mark_complete(self, pid, links):
+        assert all((chunk_id, vector_id) in self.links for chunk_id, vector_id in links.items())
+        self.papers[pid].status = "complete"
 
     def add_chunks(self, chunk_objs):
         for ch in chunk_objs:

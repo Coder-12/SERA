@@ -175,9 +175,17 @@ class VectorStoreAdapter(Protocol):
         """
         ...
 
+    def paper_vectors(self, paper_id: str) -> dict[str, str]:
+        """Enumerate vector IDs and chunk IDs for exactly one paper."""
+        ...
+
+    def require_ingestion_persistence(self) -> None:
+        """Check ingestion persistence capability without writing or flushing storage."""
+        ...
+
     def persist(self) -> None:
         """
-        Ensure durability / flush to disk. For in-memory adapters this may be a no-op.
+        Confirm that acknowledged changes survive process restart, or raise.
         """
         ...
 
