@@ -51,6 +51,7 @@ except Exception:
 
 
 from sera.configs.config import settings
+from sera.embeddings.validation import validate_embeddings
 from sera.memory.metadata_db import PaperRecord
 
 logger = logging.getLogger(__name__)
@@ -445,47 +446,18 @@ class IngestionPipeline:
 
             # 5) Embedding (bounded concurrency)
             texts = [getattr(ch, "text", "") or "" for ch in chunks]
-            embeddings: List[List[float]] = []
-            async with self.embed_sem:
-                try:
-                    embeddings = await self.embedder.embed_chunks(texts)
-                except Exception as exc:
-                    logger.exception("Embedding failed for %s: %s", pid, exc)
-                    # Try fallback: use shim per chunk if embedder supports it implicitly via fallback
-                    try:
-                        # best-effort: call embedder per chunk synchronously to isolate failures
-                        embs = []
-                        for t in texts:
-                            em = await self.embedder.embed_chunks([t])
-                            embs.extend(em)
-                        embeddings = embs
-                    except Exception as exc2:
-                        msg = f"Embedding ultimately failed for {pid}: {exc2}"
-                        logger.exception(msg)
-                        result.success = False
-                        result.message = msg
-                        result.errors.append(msg)
-                        return result
-
-            if not embeddings or len(embeddings) != len(chunks):
-                # Align lengths; if mismatched, pad with shim vectors or truncate
-                logger.warning(
-                    "Embedding count (%d) != chunks (%d) for %s — attempting alignment",
-                    len(embeddings),
-                    len(chunks),
-                    pid,
-                )
-                # attempt to align by trunc/pad with shim
-                from sera.embeddings.embedder import (
-                    Embedder as _EmbedderClass,  # type: ignore
-                )
-
-                shim = _EmbedderClass()._shim_embed
-                # pad
-                while len(embeddings) < len(chunks):
-                    embeddings.append(shim(""))
-                if len(embeddings) > len(chunks):
-                    embeddings = embeddings[: len(chunks)]
+            try:
+                async with self.embed_sem:
+                    raw_embeddings = await self.embedder.embed_chunks(texts)
+                embeddings = validate_embeddings(raw_embeddings, len(chunks))
+            except Exception as exc:
+                # Backend exceptions may contain configuration or request details.
+                message = f"Embedding failed for {pid} ({type(exc).__name__})"
+                logger.error("%s", message)
+                result.message = message
+                result.errors.append(message)
+                result.duration_seconds = time.time() - start_time
+                return result
 
             # 6) Insert vectors into vector store in batches
             vector_ids: List[str] = []

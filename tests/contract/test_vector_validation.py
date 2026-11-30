@@ -25,7 +25,7 @@ print(f"_HAS_CHROMA_ADAPTER: {_HAS_CHROMA_ADAPTER}")
 async def test_embedder_output_validity():
     """
     Ensure embedder returns a list-of-lists of floats and consistent dimensions.
-    Use default Embedder which will fallback to shim if heavy deps missing.
+    Use the default Sentence Transformers backend.
     """
     cfg = EmbedderConfig(batch_size=4)
     emb = Embedder(cfg)

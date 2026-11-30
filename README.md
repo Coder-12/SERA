@@ -17,7 +17,7 @@ Built means implementation exists, not that production reliability or performanc
 | Ingestion orchestration | Built | Single-process asyncio, dependency injection, bounded concurrency per stage and per-paper failure results |
 | Vector adapters and SQLite metadata | Built | Chroma and JSON adapters; SQLite WAL, foreign keys and explicit per-operation transactions |
 | API health endpoint | Built | FastAPI `/health` only; not a research endpoint |
-| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2 recovers pending ingestion. F3–F5 remain unresolved. |
+| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2 recovers pending ingestion. F3 rejects failed or malformed embeddings. F4–F5 remain unresolved. |
 | Global arXiv rate limiter and ingestion benchmark | In progress | Required foundation work; no verified throughput or latency claims |
 | Research query path and LLM orchestration | Planned | Evidence retrieval, planner, code executor, critic, synthesis and checkpoint/resume |
 | Memory, on-demand ingestion and sandboxed code execution | Planned | Agent-level tools and isolated memory |
@@ -30,7 +30,7 @@ Built means implementation exists, not that production reliability or performanc
 | --- | --- |
 | F1 | New ingestion stores full chunk text in SQLite, available through `MetadataDB.get_chunk(chunk_id).text`. Older preview-only rows return `None` for full text. |
 | F2 | Pending ingestion is retried within the same metadata and persistent vector-store pair. Force replaces a paper's previous set. The protocol covers process interruption in the single-event-loop ingestion model. |
-| F3 | Embedding failures or count mismatches can introduce deterministic hash vectors rather than genuine model embeddings. |
+| F3 | Embedding failures and malformed outputs stop ingestion before vector insertion. Deterministic shim vectors require explicit test configuration. |
 | F4 | The optional OpenAI embedding path calls a legacy API incompatible with the declared OpenAI 1.x dependency. |
 | F5 | Vector stores have no enforced embedding-model provenance; dimension checks alone do not prevent mixed-model vectors. |
 
@@ -97,7 +97,7 @@ The CI badge reports the remote main branch, not the result of tests in a local 
 | Retrieval | Async arXiv Atom API client with retries in `sera/ingestion/arxiv_retriever.py` |
 | Download | Streaming PDF download, size and PDF-header checks, retries, and temporary `.part` files in `sera/services/pdf_downloader.py` |
 | Parsing and chunking | PyMuPDF page extraction in `sera/parsers/pdf_parser.py`; token-sized overlapping chunks in `sera/utils/chunker.py` |
-| Embeddings | Batched Sentence Transformers, legacy OpenAI path and deterministic fallback in `sera/embeddings/embedder.py`; see F3–F5 |
+| Embeddings | Batched Sentence Transformers, legacy OpenAI path and explicit test shim in `sera/embeddings/embedder.py` |
 | Storage | Chroma or JSON vectors in `sera/memory/`; SQLite paper, chunk and vector-link metadata in `sera/memory/metadata_db.py` |
 | Ingestion | Dependency-injected pipeline in `sera/ingestion/pipeline.py` (`IngestionPipeline`) |
 

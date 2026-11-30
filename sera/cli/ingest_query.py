@@ -13,6 +13,7 @@ from pathlib import Path
 from sera.cli.storage import open_ingestion_storage
 from sera.configs.config import settings
 from sera.embeddings.embedder import Embedder, EmbedderConfig
+from sera.embeddings.validation import EmbeddingError
 from sera.ingestion.arxiv_retriever import ArxivRetriever
 from sera.ingestion.pipeline import IngestionPipeline
 from sera.parsers.pdf_parser import PDFParser
@@ -118,6 +119,9 @@ def run() -> None:
     logging.basicConfig(level=logging.INFO)
     try:
         asyncio.run(main())
+    except EmbeddingError as exc:
+        logging.error("%s", exc)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\n🛑 Interrupted by user.")
         sys.exit(1)

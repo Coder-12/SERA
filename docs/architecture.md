@@ -17,7 +17,7 @@ The ingestion pipeline is dependency-injected and uses single-process asyncio wi
 | --- | --- | --- |
 | arXiv retrieval | `sera/ingestion/arxiv_retriever.py` | Implemented retrieval client; global rate limiter required |
 | PDF download, parse, chunk | `sera/services/pdf_downloader.py`, `sera/parsers/pdf_parser.py`, `sera/utils/chunker.py` | Implemented |
-| Ingestion and embeddings | `sera/ingestion/pipeline.py`, `sera/embeddings/embedder.py` | Full chunk text stored in SQLite for new ingestion. F3–F5 repairs required. |
+| Ingestion and embeddings | `sera/ingestion/pipeline.py`, `sera/embeddings/embedder.py` | Full chunk text stored in SQLite for new ingestion. Embedding failures stop ingestion before vector insertion. F4–F5 repairs required. |
 | Metadata and vector adapters | `sera/memory/metadata_db.py`, `sera/memory/chroma_adapter.py`, `sera/memory/simple_adapter.py` | Process-restart recovery verified with disposable JSON and local Chroma stores. Corpus integrity remains open. |
 | API and orchestrator | `sera/api/api_server.py`, `sera/orchestrator/langgraph_dag.py` | Health endpoint implemented; research orchestration planned |
 

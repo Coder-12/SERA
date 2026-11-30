@@ -4,13 +4,12 @@ Unit tests for sera.embeddings.embedder.Embedder
 
 Covers:
   ✅ SentenceTransformer backend (local)
-  ✅ OpenAI fallback (mocked if key not set)
-  ✅ Shim deterministic fallback
+  ✅ OpenAI missing-client rejection (mocked)
+  ✅ Explicit deterministic shim
   ✅ Async batching and retry logic
 """
 
-import asyncio
-
+import numpy as np
 import pytest
 
 from sera.embeddings.embedder import Embedder, EmbedderConfig
@@ -34,7 +33,7 @@ async def test_sentence_transformer_embedding():
 
 
 @pytest.mark.asyncio
-async def test_shim_fallback():
+async def test_explicit_shim_is_deterministic():
     """Force shim backend and verify deterministic vector output."""
     cfg = EmbedderConfig(backend="shim")
     emb = Embedder(cfg)
@@ -44,20 +43,13 @@ async def test_shim_fallback():
     assert len(results) == 2
     assert all(len(v) == 384 for v in results)
     assert results[0] != results[1], "Shim embeddings should differ per text"
-    print("\n✅ Shim fallback works and produces deterministic embeddings.")
+    assert results == await emb.embed_chunks(texts)
 
 
-@pytest.mark.asyncio
-async def test_openai_fallback(monkeypatch):
-    """Mock OpenAI client and verify fallback path doesn't break."""
+def test_openai_missing_client_fails_closed(monkeypatch):
     monkeypatch.setattr("sera.embeddings.embedder._HAS_OPENAI", False)
-    emb = Embedder(EmbedderConfig(backend="openai"))
-    texts = ["This should use shim instead."]
-    results = await emb.embed_chunks(texts)
-
-    assert len(results) == 1
-    assert isinstance(results[0], list)
-    print("\n✅ OpenAI fallback gracefully handled with shim embedding.")
+    with pytest.raises(RuntimeError, match="OpenAI"):
+        Embedder(EmbedderConfig(backend="openai"))
 
 
 @pytest.mark.asyncio
@@ -73,24 +65,17 @@ async def test_batch_retry_logic(monkeypatch):
     emb = Embedder(cfg)
 
     called = {"count": 0}
+    texts = ["retry test one", "retry test two"]
+    expected = {texts[0]: [1.0] * 384, texts[1]: [2.0] * 384}
 
-    # ---- IMPORTANT: synchronous fake encode function ----
     def fake_encode(batch, **kwargs):
         called["count"] += 1
         if called["count"] == 1:
             raise RuntimeError("Simulated batch failure")
-        # Return deterministic numpy vector
-        import numpy as np
+        return np.array([expected[text] for text in batch])
 
-        return np.random.rand(len(batch), 384)
-
-    # overwrite the actual encode function
-    emb._model.encode = fake_encode  # type: ignore
-
-    texts = ["retry test one", "retry test two"]
+    monkeypatch.setattr(emb._model, "encode", fake_encode)
     results = await emb.embed_chunks(texts)
 
-    assert len(results) == 2
-    assert called["count"] >= 2, "Retry logic should have triggered at least twice"
-
-    print("\n✅ Retry logic triggered correctly (encode was called:", called["count"], "times)")
+    assert results == [expected[text] for text in texts]
+    assert called["count"] == 2
