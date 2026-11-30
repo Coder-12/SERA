@@ -12,7 +12,11 @@ from pathlib import Path
 
 from sera.cli.storage import open_ingestion_storage
 from sera.configs.config import settings
-from sera.embeddings.embedder import Embedder, EmbedderConfig
+from sera.embeddings.embedder import (
+    Embedder,
+    EmbedderConfig,
+    UnsupportedEmbeddingBackend,
+)
 from sera.embeddings.validation import EmbeddingError
 from sera.ingestion.arxiv_retriever import ArxivRetriever
 from sera.ingestion.pipeline import IngestionPipeline
@@ -53,6 +57,15 @@ async def main():
     logging.info(f"🚀 Starting ingestion for query: {args.query}")
 
     # Components
+    embedder = Embedder(
+        cfg=EmbedderConfig(
+            backend=settings.embed_backend,
+            model_name=getattr(settings, "embed_model_name", "all-MiniLM-L6-v2"),
+            device=getattr(settings, "embed_device", "auto"),
+            batch_size=int(getattr(settings, "embed_batch_size", 32)),
+        )
+    )
+
     metadata_db, vector_store = open_ingestion_storage(args.adapter)
     retriever = ArxivRetriever(base_url=settings.arxiv_api_base)
     downloader = PDFDownloader(base_dir=Path("data/papers"))
@@ -60,14 +73,6 @@ async def main():
     chunker = Chunker(
         chunk_tokens=getattr(settings, "chunk_tokens", 512),
         overlap_tokens=getattr(settings, "chunk_overlap", 50),
-    )
-    embedder = Embedder(
-        cfg=EmbedderConfig(  # ✅ modernized
-            backend=getattr(settings, "embed_backend", "sentence-transformers"),
-            model_name=getattr(settings, "embed_model_name", "all-MiniLM-L6-v2"),
-            device=getattr(settings, "embed_device", "auto"),
-            batch_size=int(getattr(settings, "embed_batch_size", 32)),
-        )
     )
 
     # Agent
@@ -119,7 +124,7 @@ def run() -> None:
     logging.basicConfig(level=logging.INFO)
     try:
         asyncio.run(main())
-    except EmbeddingError as exc:
+    except (EmbeddingError, UnsupportedEmbeddingBackend) as exc:
         logging.error("%s", exc)
         sys.exit(1)
     except KeyboardInterrupt:

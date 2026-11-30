@@ -33,32 +33,29 @@ except Exception:
     torch = None
     _HAS_TORCH = False
 
-_OPENAI_IMPORT_ERROR = None
-try:
-    import openai
 
-    _HAS_OPENAI = True
-except Exception as exc:
-    openai = None
-    _HAS_OPENAI = False
-    _OPENAI_IMPORT_ERROR = exc
+class UnsupportedEmbeddingBackend(ValueError):
+    """The configured backend is unavailable by design."""
 
 
 @dataclass
 class EmbedderConfig:
-    backend: str = getattr(settings, "embed_backend", "sentence-transformers")
+    backend: str = settings.embed_backend
     model_name: str = getattr(settings, "embed_model_name", "all-MiniLM-L6-v2")
     batch_size: int = int(getattr(settings, "embed_batch_size", 64))
     device: str = getattr(settings, "embed_device", "auto")
     retry_attempts: int = int(getattr(settings, "embed_retry_attempts", 3))
     retry_backoff: float = 1.0
-    openai_model: str = getattr(settings, "openai_embed_model", "text-embedding-3-small")
 
 
 class Embedder:
     def __init__(self, cfg: EmbedderConfig | None = None):
         self.cfg = cfg or EmbedderConfig()
         self._backend = self.cfg.backend
+        if self._backend not in ("sentence-transformers", "shim"):
+            raise UnsupportedEmbeddingBackend(
+                "Unsupported embedding backend. Use 'sentence-transformers' or 'shim' for tests."
+            )
         self._batch_policy()
         self._model = None
         if self._backend == "sentence-transformers":
@@ -67,12 +64,6 @@ class Embedder:
                     "Sentence Transformers dependency is unavailable"
                 ) from _ST_IMPORT_ERROR
             self._init_sentence_transformer()
-        elif self._backend == "openai":
-            self._require_openai_client()
-            if not getattr(settings, "openai_api_key", None):
-                raise EmbeddingError("OpenAI credentials are required")
-        elif self._backend != "shim":
-            raise ValueError("Unsupported embedding backend")
 
     def _batch_policy(self) -> tuple[int, int, float]:
         batch_size, attempts, backoff = (
@@ -114,13 +105,6 @@ class Embedder:
             return "cpu"
         return device_cfg
 
-    @staticmethod
-    def _require_openai_client() -> None:
-        if not _HAS_OPENAI or openai is None:
-            raise EmbeddingError(
-                "OpenAI client dependency is unavailable"
-            ) from _OPENAI_IMPORT_ERROR
-
     async def embed_chunks(self, texts: Iterable[str]) -> list[list[float]]:
         """Return one vector per input in order, or raise for the whole request."""
         inputs = list(texts)
@@ -128,11 +112,6 @@ class Embedder:
             return []
         if self._backend == "shim":
             return [self._shim_embed(text) for text in inputs]
-        if self._backend == "openai":
-            self._require_openai_client()
-            encode = self._encode_openai
-        else:
-            encode = self._encode_sentence_transformers
 
         batch_size, attempts, initial_delay = self._batch_policy()
         results = []
@@ -142,7 +121,7 @@ class Embedder:
             delay = initial_delay
             for attempt in range(1, attempts + 1):
                 try:
-                    raw = await asyncio.to_thread(encode, batch)
+                    raw = await asyncio.to_thread(self._encode_sentence_transformers, batch)
                 except MemoryError as exc:
                     raise EmbeddingError(f"{self._backend} embedding ran out of memory") from exc
                 except Exception as exc:
@@ -171,14 +150,6 @@ class Embedder:
             show_progress_bar=False,
         )
         return embeddings.tolist() if hasattr(embeddings, "tolist") else embeddings
-
-    def _encode_openai(self, texts: list[str]):
-        # The legacy SDK call is retained for the separately scoped F4 decision.
-        vectors = []
-        for text in texts:
-            response = openai.Embedding.create(input=text, model=self.cfg.openai_model)
-            vectors.append(response["data"][0]["embedding"])
-        return vectors
 
     def _shim_embed(self, text: str, dim: int = 384) -> list[float]:
         """Produce a deterministic vector for the explicitly selected test backend."""

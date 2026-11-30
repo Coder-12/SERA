@@ -4,7 +4,7 @@ Unit tests for sera.embeddings.embedder.Embedder
 
 Covers:
   ✅ SentenceTransformer backend (local)
-  ✅ OpenAI missing-client rejection (mocked)
+  ✅ Removed OpenAI backend rejection
   ✅ Explicit deterministic shim
   ✅ Async batching and retry logic
 """
@@ -46,10 +46,11 @@ async def test_explicit_shim_is_deterministic():
     assert results == await emb.embed_chunks(texts)
 
 
-def test_openai_missing_client_fails_closed(monkeypatch):
-    monkeypatch.setattr("sera.embeddings.embedder._HAS_OPENAI", False)
-    with pytest.raises(RuntimeError, match="OpenAI"):
-        Embedder(EmbedderConfig(backend="openai"))
+def test_openai_backend_is_unsupported():
+    config = EmbedderConfig(backend="openai")
+    with pytest.raises(ValueError, match="Unsupported embedding backend"):
+        Embedder(config)
+    assert config.backend == "openai"
 
 
 @pytest.mark.asyncio

@@ -35,17 +35,10 @@ def test_unknown_backend_is_rejected(shim_spy):
     shim_spy.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("backend", "flag", "message"),
-    [
-        ("sentence-transformers", "_HAS_ST", "Sentence Transformers"),
-        ("openai", "_HAS_OPENAI", "OpenAI"),
-    ],
-)
-def test_missing_backend_dependency_fails(monkeypatch, shim_spy, backend, flag, message):
-    monkeypatch.setattr(module, flag, False)
-    with pytest.raises(RuntimeError, match=message):
-        Embedder(cfg(backend=backend))
+def test_missing_sentence_transformer_dependency_fails(monkeypatch, shim_spy):
+    monkeypatch.setattr(module, "_HAS_ST", False)
+    with pytest.raises(RuntimeError, match="Sentence Transformers"):
+        Embedder(cfg(backend="sentence-transformers"))
     shim_spy.assert_not_called()
 
 
@@ -130,28 +123,6 @@ async def test_memory_error_is_bounded_without_configuration_drift(monkeypatch, 
         await asyncio.wait_for(emb.embed_chunks(["alpha", "beta"]), timeout=0.15)
     assert error.value.__cause__ is cause
     assert emb.cfg.batch_size == 4 and encode.call_count == 1
-    shim_spy.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_openai_missing_credentials_and_execution_failure(monkeypatch, shim_spy, caplog):
-    secret = "fake-test-only-credential"
-    cause = RuntimeError(secret)
-    create = Mock(side_effect=cause)
-    monkeypatch.setattr(module, "openai", SimpleNamespace(Embedding=SimpleNamespace(create=create)))
-    monkeypatch.setattr(module, "_HAS_OPENAI", True)
-    monkeypatch.setattr(module, "settings", SimpleNamespace(openai_api_key=None))
-    with pytest.raises(RuntimeError, match="credentials"):
-        Embedder(cfg(backend="openai"))
-    create.assert_not_called()
-
-    monkeypatch.setattr(module, "settings", SimpleNamespace(openai_api_key=secret))
-    emb = Embedder(cfg(backend="openai", retry_attempts=2))
-    with pytest.raises(RuntimeError, match="embedding.*failed") as error:
-        await emb.embed_chunks(["offline"])
-    assert error.value.__cause__ is cause
-    assert create.call_count == 2
-    assert secret not in caplog.text and secret not in str(error.value)
     shim_spy.assert_not_called()
 
 

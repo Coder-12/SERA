@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     Example:
         arxiv_api_base  ->  ARXIV_API_BASE
         openai_api_key  ->  OPENAI_API_KEY
+        embed_backend   ->  EMBED_BACKEND
         st_model        ->  ST_MODEL
     """
 
@@ -20,14 +21,19 @@ class Settings(BaseSettings):
         description="Base URL for ArXiv API",
     )
 
-    # === Embeddings ===
+    # === Shared provider credentials ===
     openai_api_key: str | None = Field(
         default=None,
         description="OpenAI API key (optional)",
     )
+    # === Embeddings ===
+    embed_backend: str = Field(
+        default="sentence-transformers",
+        description="Local SentenceTransformer backend or explicit test shim",
+    )
     st_model: str = Field(
         default="all-MiniLM-L6-v2",
-        description="SentenceTransformer model name (used if no API key)",
+        description="SentenceTransformer model name, independent of API credentials",
     )
 
     # === Vector Store ===
