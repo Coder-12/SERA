@@ -7,7 +7,7 @@ import pytest
 
 from sera.memory.chroma_adapter import ChromaAdapter
 from tests.ingestion.test_f2_recovery import open_stores, pipeline
-from tests.ingestion.test_ingest_paper import FakePaperMeta
+from tests.ingestion.test_ingest_paper import TEST_MANIFEST, FakePaperMeta
 
 
 def catalog_state(db):
@@ -38,7 +38,9 @@ async def test_unsupported_backend_rejected_before_mutation(tmp_path, monkeypatc
         # Exercise remote configuration without creating any network client.
         monkeypatch.setattr(ChromaAdapter, "_init_client", lambda self: chromadb.EphemeralClient())
         url = "https://offline.example"
-    rejected = ChromaAdapter(f"sera-preflight-{mode}-{force}", chroma_api_url=url)
+    rejected = ChromaAdapter(
+        f"sera-preflight-{mode}-{force}", chroma_api_url=url, manifest=TEST_MANIFEST
+    )
     rejected._collection.add(
         ids=["existing-vector"],
         embeddings=[[1.0, 0.0, 0.0]],

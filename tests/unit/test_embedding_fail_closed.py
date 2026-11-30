@@ -7,6 +7,7 @@ import pytest
 from sera.embeddings import embedder as module
 from sera.embeddings.embedder import Embedder, EmbedderConfig
 from sera.utils import embedding_utils as legacy
+from tests.embedding_fixtures import synthetic_manifest
 
 
 @pytest.fixture
@@ -17,6 +18,7 @@ def shim_spy(monkeypatch):
 
 
 def fake_model(monkeypatch, encoder):
+    monkeypatch.setattr(Embedder, "_identify_model", lambda self: synthetic_manifest(2))
     monkeypatch.setattr(module, "_HAS_ST", True)
     monkeypatch.setattr(
         module, "SentenceTransformer", Mock(return_value=SimpleNamespace(encode=encoder))

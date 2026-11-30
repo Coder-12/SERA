@@ -15,7 +15,8 @@ import os
 import uuid
 from typing import Any, Dict, List
 
-from sera.configs.config import settings
+from sera.embeddings.manifest import EmbeddingCompatibilityError
+from sera.memory.vector_store_interface import EMBEDDING_MANIFEST_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,10 @@ class SimpleVectorStore:
 
     def _load(self) -> Dict[str, Any]:
         with open(self.storage_path, "r") as f:
-            return json.load(f)
+            data = json.load(f)
+        if EMBEDDING_MANIFEST_KEY in data:
+            raise EmbeddingCompatibilityError("Manifested collections require SimpleVectorAdapter")
+        return data
 
     def _save(self, data: Dict[str, Any]) -> None:
         with open(self.storage_path, "w") as f:

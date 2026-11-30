@@ -32,6 +32,7 @@ from sera.embeddings.embedder import (
     EmbedderConfig,
     UnsupportedEmbeddingBackend,
 )
+from sera.embeddings.manifest import EmbeddingCompatibilityError
 from sera.embeddings.validation import EmbeddingError
 from sera.ingestion.arxiv_retriever import ArxivRetriever
 from sera.ingestion.pipeline import IngestionPipeline
@@ -108,7 +109,7 @@ async def main():
         )
     )
 
-    metadata_db, vector_store = open_ingestion_storage(args.adapter)
+    metadata_db, vector_store = open_ingestion_storage(args.adapter, manifest=embedder.manifest)
     retriever = ArxivRetriever(base_url=settings.arxiv_api_base)
     downloader = PDFDownloader(base_dir=Path("data/papers"))
     parser_obj = PDFParser()
@@ -219,7 +220,7 @@ def run() -> None:
 
     try:
         asyncio.run(main())
-    except (EmbeddingError, UnsupportedEmbeddingBackend) as exc:
+    except (EmbeddingError, UnsupportedEmbeddingBackend, EmbeddingCompatibilityError) as exc:
         logging.error("%s", exc)
         sys.exit(1)
     except KeyboardInterrupt:

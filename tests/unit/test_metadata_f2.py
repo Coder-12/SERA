@@ -34,7 +34,7 @@ def test_v2_migration_is_additive_and_conservative(tmp_path, version):
     assert db.find_paper("paper").status == "pending"
     assert db.get_chunk("chunk").text == ("complete Unicode 日本語" if version else None)
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
+        assert conn.execute("SELECT version FROM schema_version").fetchall() == [(3,)]
         assert conn.execute("SELECT * FROM papers").fetchall() == [(*LEGACY_PAPER, "pending")]
         assert conn.execute("SELECT * FROM vectors").fetchall() == [LEGACY_VECTOR]
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

@@ -6,9 +6,13 @@ import pytest
 
 from sera.memory.chroma_adapter import ChromaAdapter
 from sera.memory.vector_store_interface import SearchResult
+from tests.embedding_fixtures import synthetic_manifest
+
+MANIFEST = synthetic_manifest(4)
 
 
 class FakeCollection:
+    metadata = {"embedding_manifest": MANIFEST.to_json()}
 
     def __init__(self, supported_includes):
         """
@@ -50,7 +54,7 @@ class FakeClient:
     def list_collections(self):
         return ["fake"]
 
-    def get_collection(self, name):
+    def get_collection(self, name, *, embedding_function=None):
         return self.collection
 
 
@@ -78,10 +82,10 @@ def test_chroma_include_detection(monkeypatch, supported_includes):
 
     monkeypatch.setattr(ChromaAdapter, "_init_client", fake_init_client)
 
-    adapter = ChromaAdapter(collection_name="test")
+    adapter = ChromaAdapter(collection_name="test", manifest=MANIFEST)
 
     # Trigger include detection
-    include = adapter._detect_query_include()
+    include = adapter._detect_query_include([0.123] * MANIFEST.dimension)
 
     assert "embeddings" in include
     # ensure detected include is subset of allowed includes
@@ -101,15 +105,15 @@ def test_chroma_add_and_query(monkeypatch):
 
     monkeypatch.setattr(ChromaAdapter, "_init_client", fake_init_client)
 
-    adapter = ChromaAdapter(collection_name="test")
+    adapter = ChromaAdapter(collection_name="test", manifest=MANIFEST)
 
     vectors = [[0.1, 0.2, 0.3, 0.4]]
     metadatas = [{"chunk_id": "c1"}]
 
-    ids = adapter.add_documents(vectors, metadatas)
+    ids = adapter.add_documents(vectors, metadatas, manifest=MANIFEST)
     assert len(ids) == 1
 
-    results = adapter.similarity_search([0.1, 0.2, 0.3, 0.4], top_k=1)
+    results = adapter.similarity_search([0.1, 0.2, 0.3, 0.4], top_k=1, manifest=MANIFEST)
     assert isinstance(results, list)
     assert len(results) == 1
     assert isinstance(results[0], SearchResult)
@@ -131,10 +135,10 @@ def test_chroma_score_conversion(monkeypatch):
 
     monkeypatch.setattr(ChromaAdapter, "_init_client", fake_init_client)
 
-    adapter = ChromaAdapter(collection_name="test")
-    adapter.add_documents([[0, 0, 0, 1]], [{"x": 1}])
+    adapter = ChromaAdapter(collection_name="test", manifest=MANIFEST)
+    adapter.add_documents([[0, 0, 0, 1]], [{"x": 1}], manifest=MANIFEST)
 
-    res = adapter.similarity_search([0, 0, 0, 1], 1)
+    res = adapter.similarity_search([0, 0, 0, 1], 1, manifest=MANIFEST)
     score = res[0].score
 
     # L2->sim conversion: 1/(1+dist)
@@ -150,8 +154,8 @@ def test_chroma_metadata_passthrough(monkeypatch):
 
     monkeypatch.setattr(ChromaAdapter, "_init_client", fake_init_client)
 
-    adapter = ChromaAdapter(collection_name="test")
-    adapter.add_documents([[1, 2, 3, 4]], [{"hello": "world"}])
+    adapter = ChromaAdapter(collection_name="test", manifest=MANIFEST)
+    adapter.add_documents([[1, 2, 3, 4]], [{"hello": "world"}], manifest=MANIFEST)
 
-    res = adapter.similarity_search([1, 2, 3, 4], 1)
+    res = adapter.similarity_search([1, 2, 3, 4], 1, manifest=MANIFEST)
     assert res[0].metadata["hello"] == "world"

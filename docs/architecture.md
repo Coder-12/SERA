@@ -17,11 +17,31 @@ The ingestion pipeline is dependency-injected and uses single-process asyncio wi
 | --- | --- | --- |
 | arXiv retrieval | `sera/ingestion/arxiv_retriever.py` | Implemented retrieval client; global rate limiter required |
 | PDF download, parse, chunk | `sera/services/pdf_downloader.py`, `sera/parsers/pdf_parser.py`, `sera/utils/chunker.py` | Implemented |
-| Ingestion and embeddings | `sera/ingestion/pipeline.py`, `sera/embeddings/embedder.py` | Full chunk text stored in SQLite for new ingestion. Embedding failures stop ingestion before vector insertion. F5 provenance remains open. |
+| Ingestion and embeddings | `sera/ingestion/pipeline.py`, `sera/embeddings/embedder.py` | Full chunk text stored in SQLite for new ingestion. Embedding failures stop ingestion before vector insertion. Collection compatibility is enforced by the embedding manifest. |
 | Metadata and vector adapters | `sera/memory/metadata_db.py`, `sera/memory/chroma_adapter.py`, `sera/memory/simple_adapter.py` | Process-restart recovery verified with disposable JSON and local Chroma stores. Corpus integrity remains open. |
 | API and orchestrator | `sera/api/api_server.py`, `sera/orchestrator/langgraph_dag.py` | Health endpoint implemented; research orchestration planned |
 
-Metadata schema version 1 stores full text for newly ingested chunks. Legacy preview-only rows retain their previews and have unknown full text. Schema version 2 tracks pending and complete papers. Pending retries clear paper-scoped vector state before rebuilding. Sentence Transformers runs locally by default. The deterministic shim requires explicit test configuration. Embedding failures and malformed results stop ingestion before vector insertion. F4 removed the OpenAI embedding backend. F5 model provenance remains open. D3 governs future LLM provider selection independently. See [README limitations](../README.md#known-foundation-limitations) and §13 Phase 0.3 of the design. SQLite per-operation transactions do not establish atomicity across SQLite and the vector store. Ingestion checks persistent-backend capability before writing. Completion separately checks the persisted vector and link state. The historical shared catalog requires an explicit ownership decision before migration or rebuild.
+Metadata schema version 1 stores full text for newly ingested chunks. Legacy preview-only rows retain their previews and have unknown full text. Schema version 2 tracks pending and complete papers. Pending retries clear paper-scoped vector state before rebuilding. Sentence Transformers runs locally by default. The deterministic shim requires explicit test configuration. Embedding failures and malformed results stop ingestion before vector insertion. F4 removed the OpenAI embedding backend. D3 governs future LLM provider selection independently. See [README limitations](../README.md#known-foundation-limitations) and §13 Phase 0.3 of the design. SQLite per-operation transactions do not establish atomicity across SQLite and the vector store. Ingestion checks persistent-backend capability before writing. Completion separately checks the persisted vector and link state. The historical shared catalog requires an explicit ownership decision before migration or rebuild.
+
+### Embedding manifests
+
+The local SentenceTransformer loads the pinned MiniLM revision and checks the loaded artifact identity,
+output dimension and Transformer → Pooling → Normalize module layout. The shim has its own synthetic
+identity and algorithm version. Both use L2 normalization. The immutable producer manifest records
+backend, model, artifact revision, dimension and normalization. JSON and Chroma each retain their own
+collection binding, and insert and search require an exact match and a valid input vector batch.
+
+SQLite schema version 3 adds a singleton binding for each dedicated ingestion catalog. Schema migration
+preserves records and leaves historical provenance unknown. Pair initialization checks that its directory
+is fresh, persists the vector-side binding, commits the SQLite schema and binding together, and verifies
+agreement before returning either store. A process interruption that leaves only one side or an unbound
+catalog requires operator review. If both sides are already durably bound and agree, reopening is safe.
+Deleting all vectors and force replacement keep the binding. Existing unbound or incompatible pairs require
+a separate, approved migration or rebuild.
+
+This is a single-writer process-restart protocol. The declared producer manifest is enforced at the
+application boundary. It does not authenticate arbitrary vectors supplied by in-process callers or
+guarantee atomicity across storage engines.
 
 ## Approved target architecture
 

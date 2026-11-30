@@ -26,9 +26,10 @@ VSTORE = os.environ.get("SERA_VSTORE", "chroma")  # set to "simple" to avoid chr
 
 @pytest.fixture
 def storage_pair(tmp_path):
-    metadata_db, vstore = open_ingestion_storage(VSTORE, tmp_path)
+    embedder = Embedder(cfg=EmbedderConfig(batch_size=EMBED_BATCH_SIZE))
+    metadata_db, vstore = open_ingestion_storage(VSTORE, tmp_path, manifest=embedder.manifest)
     try:
-        yield metadata_db, vstore
+        yield metadata_db, vstore, embedder
     finally:
         vstore.close()
         metadata_db.close()
@@ -47,7 +48,7 @@ async def test_full_end_to_end(tmp_path, storage_pair):
       - link metadata
       - query vectors
     """
-    metadata_db, vstore = storage_pair
+    metadata_db, vstore, embedder = storage_pair
 
     # ---------- Retriever ----------
     retriever = ArxivRetriever(timeout_seconds=30, max_retries=3)
@@ -89,8 +90,6 @@ async def test_full_end_to_end(tmp_path, storage_pair):
     texts = [c.text for c in chunks]
 
     # ---------- Embedder ----------
-    emb_cfg = EmbedderConfig(batch_size=EMBED_BATCH_SIZE)
-    embedder = Embedder(cfg=emb_cfg)
     embeddings = await embedder.embed_chunks(texts)
     assert len(embeddings) == len(texts)
     dim = len(embeddings[0])
@@ -134,7 +133,7 @@ async def test_full_end_to_end(tmp_path, storage_pair):
         }
         for cr in chunk_records
     ]
-    ids = vstore.add_documents(embeddings, metadatas)
+    ids = vstore.add_documents(embeddings, metadatas, manifest=embedder.manifest)
     assert len(ids) == len(embeddings)
 
     # Link vectors
@@ -145,7 +144,7 @@ async def test_full_end_to_end(tmp_path, storage_pair):
 
     # Basic sanity query using first chunk embedding
     qvec = embeddings[0]
-    results = vstore.similarity_search(qvec, top_k=3)
+    results = vstore.similarity_search(qvec, top_k=3, manifest=embedder.manifest)
     assert isinstance(results, list)
     assert len(results) > 0
     # ensure top result metadata corresponds to this paper (best-effort)

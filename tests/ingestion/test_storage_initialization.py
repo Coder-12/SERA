@@ -10,6 +10,7 @@ from sera.ingestion.arxiv_retriever import PaperMeta
 from sera.memory.chroma_adapter import ChromaAdapter
 from sera.memory.simple_adapter import SimpleVectorAdapter
 from sera.parsers.pdf_parser import PageData
+from tests.embedding_fixtures import synthetic_manifest
 from tests.integration import test_full_integration_live as component
 from tests.integration import test_integration_real_query as manual
 
@@ -54,7 +55,12 @@ class Parser:
         return [PageData(0, TEXT, len(TEXT), len(TEXT.split()))]
 
 
+TEST_MANIFEST = synthetic_manifest(3)
+
+
 class Embedder:
+    manifest = TEST_MANIFEST
+
     def __init__(self, *args, **kwargs):
         pass
 
@@ -102,7 +108,7 @@ async def test_cli_initializes_its_pair_without_adopting_historical_stores(
 
     await module.main()
 
-    db, store = open_ingestion_storage(backend)
+    db, store = open_ingestion_storage(backend, manifest=TEST_MANIFEST)
     assert isinstance(store, paired_type(backend))
     assert_ingested(db, store)
     assert all(path.read_bytes() == b"historical and ambiguous" for path in legacy)
@@ -117,7 +123,7 @@ def test_incomplete_cli_pair_is_rejected_without_initialization(tmp_path, side):
     present = pair / ("metadata.db" if side == "catalog" else "vectors.json")
     present.write_bytes(b"existing unpaired data")
     with pytest.raises(RuntimeError, match="Incomplete storage pair"):
-        open_ingestion_storage("simple", tmp_path)
+        open_ingestion_storage("simple", tmp_path, manifest=TEST_MANIFEST)
     assert list(pair.iterdir()) == [present]
     assert present.read_bytes() == b"existing unpaired data"
 
@@ -130,11 +136,11 @@ async def test_manual_runner_uses_disposable_persistent_pair(tmp_path, monkeypat
     original = manual._run_real_integration
     roots = []
 
-    async def inspect(root, db, store):
+    async def inspect(root, db, store, embedder):
         roots.append(root)
         assert db.db_path.is_relative_to(root)
         assert isinstance(store, paired_type(backend))
-        await original(root, db, store)
+        await original(root, db, store, embedder)
         assert_ingested(db, store)
 
     monkeypatch.setattr(manual, "_run_real_integration", inspect)
@@ -149,19 +155,20 @@ async def test_live_component_initialization_and_assertions_offline(tmp_path, mo
     fake_upstream(monkeypatch, component)
     monkeypatch.setattr(component, "VSTORE", backend)
     with closing(component.storage_pair.__wrapped__(tmp_path)) as fixture:
-        db, store = next(fixture)
+        db, store, embedder = next(fixture)
         assert db.db_path.is_relative_to(tmp_path)
         assert isinstance(store, paired_type(backend))
-        await component.test_full_end_to_end(tmp_path, (db, store))
+        await component.test_full_end_to_end(tmp_path, (db, store, embedder))
 
 
 @pytest.mark.asyncio
 async def test_live_component_propagates_required_persistence_failure(tmp_path, monkeypatch):
     fake_upstream(monkeypatch, component)
-    db, store = open_ingestion_storage("simple", tmp_path)
+    db, store = open_ingestion_storage("simple", tmp_path, manifest=TEST_MANIFEST)
+    embedder = Embedder()
     store.autosave = False
     failure = Mock(side_effect=OSError("injected persistence failure"))
     monkeypatch.setattr(store, "persist", failure)
     with pytest.raises(OSError, match="injected persistence failure"):
-        await component.test_full_end_to_end(tmp_path, (db, store))
+        await component.test_full_end_to_end(tmp_path, (db, store, embedder))
     failure.assert_called_once_with()

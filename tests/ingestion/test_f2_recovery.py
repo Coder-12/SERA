@@ -16,6 +16,7 @@ from sera.memory.metadata_db import MetadataDB
 from sera.memory.simple_adapter import SimpleVectorAdapter
 from sera.utils.chunker import Chunker
 from tests.ingestion.test_ingest_paper import (
+    TEST_MANIFEST,
     FakeDownloader,
     FakeEmbedder,
     FakePaperMeta,
@@ -26,11 +27,11 @@ from tests.ingestion.test_ingest_paper import (
 
 def open_stores(path, backend="json"):
     db = MetadataDB(path / "metadata.sqlite")
-    db.init()
+    db.init(manifest=TEST_MANIFEST)
     store = (
-        SimpleVectorAdapter(path / "vectors.json", autosave=True)
+        SimpleVectorAdapter(path / "vectors.json", autosave=True, manifest=TEST_MANIFEST)
         if backend == "json"
-        else ChromaAdapter("sera-f2-recovery", persist_path=path / "chroma")
+        else ChromaAdapter("sera-f2-recovery", persist_path=path / "chroma", manifest=TEST_MANIFEST)
     )
     return db, store
 
@@ -102,11 +103,11 @@ async def test_failure_then_reopen_and_retry(tmp_path, monkeypatch, boundary):
         else:
             add = store.add_documents
 
-            def faulty_add(vectors, metadata):
+            def faulty_add(vectors, metadata, *, manifest):
                 if boundary == "partial":
-                    add(vectors[:1], metadata[:1])
+                    add(vectors[:1], metadata[:1], manifest=manifest)
                     raise RuntimeError("inserted a durable partial batch")
-                ids = add(vectors, metadata)
+                ids = add(vectors, metadata, manifest=manifest)
                 return ids[:-1] if boundary == "short" else list(reversed(ids))
 
             patch.setattr(store, "add_documents", faulty_add)
@@ -178,10 +179,10 @@ async def test_cancelled_attempt_keeps_lock_until_storage_finishes(tmp_path, mon
     loop = asyncio.get_running_loop()
     add = store.add_documents
 
-    def slow_add(vectors, metadata):
+    def slow_add(vectors, metadata, *, manifest):
         loop.call_soon_threadsafe(started.set)
         assert release.wait(5)
-        return add(vectors, metadata)
+        return add(vectors, metadata, manifest=manifest)
 
     monkeypatch.setattr(store, "add_documents", slow_add)
     paper = FakePaperMeta("target")
@@ -221,8 +222,8 @@ def run_crashing_ingest(path, backend):
     db, store = open_stores(path, backend)
     add = store.add_documents
 
-    def write_and_terminate(vectors, metadata):
-        ids = add(vectors, metadata)
+    def write_and_terminate(vectors, metadata, *, manifest):
+        ids = add(vectors, metadata, manifest=manifest)
         assert ids
         store.persist()
         os.kill(os.getpid(), signal.SIGKILL)

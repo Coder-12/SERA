@@ -11,6 +11,7 @@ from sera.ingestion.pipeline import IngestionPipeline
 from sera.memory.metadata_db import ChunkRecord, MetadataDB, PaperRecord
 from sera.memory.simple_adapter import SimpleVectorAdapter
 from sera.utils.chunker import Chunker, PageData
+from tests.embedding_fixtures import synthetic_manifest
 
 # ---------------------------------------------------------
 # Fake Components
@@ -51,11 +52,16 @@ class FakeParser:
         ]
 
 
+TEST_MANIFEST = synthetic_manifest(3)
+
+
 class FakeEmbedder:
     """
     Deterministic embeddings for each chunk:
     For chunk k -> embedding = [k, k, k]
     """
+
+    manifest = TEST_MANIFEST
 
     async def embed_chunks(self, texts):
         out = []
@@ -73,14 +79,16 @@ class FakeEmbedder:
 def temp_db():
     with tempfile.TemporaryDirectory() as tmpdir:
         db = MetadataDB(Path(tmpdir) / "metadata.db")
-        db.init()
+        db.init(manifest=TEST_MANIFEST)
         yield db
 
 
 @pytest.fixture
 def temp_vector_store():
     with tempfile.TemporaryDirectory() as tmpdir:
-        store = SimpleVectorAdapter(Path(tmpdir) / "vectors.json", autosave=True)
+        store = SimpleVectorAdapter(
+            Path(tmpdir) / "vectors.json", autosave=True, manifest=TEST_MANIFEST
+        )
         yield store
 
 
@@ -199,12 +207,14 @@ async def test_failure_in_chunker(agent, temp_db, temp_vector_store, monkeypatch
 @pytest.mark.asyncio
 async def test_failure_in_vector_store(agent, temp_db, temp_vector_store, monkeypatch):
     class BadVectorStore:
+        manifest = TEST_MANIFEST
+
         paper_vectors = staticmethod(temp_vector_store.paper_vectors)
         require_ingestion_persistence = staticmethod(
             temp_vector_store.require_ingestion_persistence
         )
 
-        def add_documents(self, vectors, metadatas):
+        def add_documents(self, vectors, metadatas, *, manifest):
             raise RuntimeError("vector insert error")
 
     monkeypatch.setattr(agent, "vector_store", BadVectorStore())

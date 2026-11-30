@@ -23,15 +23,6 @@ That allows SERA to:
 Think of this file as the **blueprint**, while `simple_adapter.py` and
 `chroma_adapter.py` are the **engines** implementing it.
 
-Example usage:
----------------
-from sera.memory.vector_store_interface import VectorStoreAdapter
-from sera.memory.simple_adapter import SimpleVectorAdapter
-
-store: VectorStoreAdapter = SimpleVectorAdapter("data/store.json")
-store.add_documents(vectors, metadatas)
-results = store.similarity_search(query_vector)
-
 Provides:
 - a Protocol (`VectorStoreAdapter`) describing the adapter API that concrete
   implementations (ChromaAdapter, SimpleAdapter) must follow, and
@@ -50,6 +41,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Protocol
+
+from sera.embeddings.manifest import EmbeddingManifest
+from sera.embeddings.validation import EmbeddingError, validate_embeddings
+
+EMBEDDING_MANIFEST_KEY = "embedding_manifest"
+
 
 # -------------------------
 # Exceptions
@@ -86,6 +83,23 @@ class VectorNotFound(VectorStoreError):
     """Raised when a requested vector id is not found."""
 
 
+def validate_collection_vectors(
+    vectors: list[list[float]], manifest: EmbeddingManifest
+) -> list[list[float]]:
+    """Validate all vectors before an adapter issues any backend operation."""
+    if any(
+        isinstance(vector, (list, tuple)) and vector and len(vector) != manifest.dimension
+        for vector in vectors
+    ):
+        raise VectorDimensionMismatch(
+            f"Vector dimension does not match collection dimension {manifest.dimension}"
+        )
+    try:
+        return validate_embeddings(vectors, len(vectors), manifest.dimension)
+    except EmbeddingError as exc:
+        raise VectorInsertError(str(exc)) from exc
+
+
 # -------------------------
 # Result models
 # -------------------------
@@ -118,11 +132,20 @@ class VectorStoreAdapter(Protocol):
     input vectors and returned IDs where applicable.
     """
 
+    @property
+    def manifest(self) -> EmbeddingManifest:
+        """Return the established collection binding."""
+        ...
+
     def add_documents(
-        self, vectors: List[List[float]], metadatas: List[Dict[str, Any]]
+        self,
+        vectors: List[List[float]],
+        metadatas: List[Dict[str, Any]],
+        *,
+        manifest: EmbeddingManifest | None = None,
     ) -> List[str]:
         """
-        Store provided vectors with their corresponding metadata.
+        Store provided vectors and metadata only for the supplied producer manifest.
 
         Parameters
         ----------
@@ -145,9 +168,15 @@ class VectorStoreAdapter(Protocol):
         """
         ...
 
-    def similarity_search(self, query_vector: List[float], top_k: int = 10) -> List[SearchResult]:
+    def similarity_search(
+        self,
+        query_vector: List[float],
+        top_k: int = 10,
+        *,
+        manifest: EmbeddingManifest | None = None,
+    ) -> List[SearchResult]:
         """
-        Perform a k-NN similarity search.
+        Perform a k-NN search only for the supplied producer manifest.
 
         Parameters
         ----------

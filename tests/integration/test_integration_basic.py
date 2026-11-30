@@ -17,19 +17,20 @@ Covers:
 Expected Output:
 ----------------
 ✅ Success result with dummy paper_id="mock-001"
-✅ Metadata DB & JSON vector file created under /data
+✅ Metadata DB and JSON vectors use a disposable pair
 ✅ No exceptions or warnings
 """
 import asyncio
 import logging
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from sera.cli.storage import open_ingestion_storage
 from sera.embeddings.embedder import Embedder
 
 # Core components
 from sera.ingestion.pipeline import IngestionPipeline
-from sera.memory.metadata_db import MetadataDB
-from sera.memory.simple_adapter import SimpleVectorAdapter
 from sera.parsers.pdf_parser import PDFParser
 from sera.utils.chunker import Chunker
 
@@ -73,8 +74,11 @@ class DummyRetriever:
 class DummyDownloader:
     """Creates a minimal valid PDF locally to simulate download."""
 
+    def __init__(self, root):
+        self.root = root
+
     async def fetch(self, paper_id: str, pdf_url: str, force: bool = False):
-        pdf_path = Path("data/pdfs/mock.pdf")
+        pdf_path = self.root / "pdfs/mock.pdf"
         pdf_path.parent.mkdir(parents=True, exist_ok=True)
         pdf_path.write_bytes(b"%PDF-1.4\n%EOF")  # minimal valid header
         return pdf_path
@@ -87,15 +91,19 @@ class DummyDownloader:
 
 async def run_basic_integration() -> None:
     """Execute a full offline integration test."""
+    with TemporaryDirectory(prefix="sera-mock-") as directory:
+        root = Path(directory)
+        embedder = Embedder()
+        db, store = open_ingestion_storage("simple", root, manifest=embedder.manifest)
+        with closing(db), closing(store):
+            await _run_basic_integration(root, db, store, embedder)
+
+
+async def _run_basic_integration(root, metadata_db, vector_store, embedder):
     retriever = DummyRetriever()
-    downloader = DummyDownloader()
+    downloader = DummyDownloader(root)
     parser = PDFParser()
     chunker = Chunker(chunk_tokens=50, overlap_tokens=10)
-    embedder = Embedder()
-    vector_store = SimpleVectorAdapter("data/simple_vectors.json")
-    metadata_db = MetadataDB("data/test_metadata.db")
-    metadata_db.init()
-
     agent = IngestionPipeline(
         retriever=retriever,
         downloader=downloader,
@@ -120,9 +128,9 @@ async def run_basic_integration() -> None:
 
     # Sanity checks
     print("\n[CHECK] Files created:")
-    print(f"  • PDF Exists: {Path('data/pdfs/mock.pdf').exists()}")
-    print(f"  • Metadata DB Exists: {Path('data/test_metadata.db').exists()}")
-    print(f"  • Vector Store Exists: {Path('data/simple_vectors.json').exists()}")
+    print(f"  • PDF Exists: {(root / 'pdfs/mock.pdf').exists()}")
+    print(f"  • Metadata DB Exists: {metadata_db.db_path.exists()}")
+    print(f"  • Vector Store Exists: {vector_store.storage_path.exists()}")
 
 
 if __name__ == "__main__":

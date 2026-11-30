@@ -11,6 +11,7 @@ Purpose
 
 Storage schema (in JSON file):
 {
+  "embedding_manifest": "<canonical manifest JSON>",
   "vectors": [
       {"id": "<uuid>", "vector": [float,...], "metadata": {...}},
       ...
@@ -23,19 +24,28 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from sera.embeddings.manifest import (
+    EmbeddingCompatibilityError,
+    EmbeddingManifest,
+    require_compatible,
+)
+
 from .vector_store_interface import (
+    EMBEDDING_MANIFEST_KEY,
     SearchResult,
-    VectorDimensionMismatch,
+)
+from .vector_store_interface import VectorDimensionMismatch as VectorDimensionMismatch
+from .vector_store_interface import (
     VectorInsertError,
-    VectorNotFound,
     VectorStoreAdapter,
+    validate_collection_vectors,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,43 +71,46 @@ class SimpleVectorAdapter(VectorStoreAdapter):
     """
 
     def __init__(
-        self, storage_path: str | Path = "data/simple_vectors.json", autosave: bool = True
+        self,
+        storage_path: str | Path = "data/simple_vectors.json",
+        autosave: bool = True,
+        *,
+        manifest: EmbeddingManifest,
+        create: bool = True,
     ):
         self.storage_path = Path(storage_path)
         self._lock = threading.RLock()
         self._entries: List[_Entry] = []
-        self._dim: Optional[int] = None
+        require_compatible(manifest, manifest)
+        self._manifest = manifest
         self._dirty: bool = False
         self.autosave = bool(autosave)
-        # Ensure directory exists
-        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-        # Load existing data if present
-        self._load()
+        if self.storage_path.exists():
+            self._load()
+        elif create:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            self.persist()
+        else:
+            raise EmbeddingCompatibilityError("Missing JSON collection binding")
 
-    # --------------------
-    # I/O
-    # --------------------
+    @property
+    def manifest(self) -> EmbeddingManifest:
+        return self._manifest
+
     def _load(self) -> None:
-        if not self.storage_path.exists():
-            self._entries = []
-            self._dim = None
-            return
-        try:
-            with self.storage_path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            vectors = data.get("vectors", [])
-            self._entries = [
-                _Entry(id=v["id"], vector=v["vector"], metadata=v.get("metadata", {}))
-                for v in vectors
-            ]
-            if self._entries:
-                self._dim = len(self._entries[0].vector)
-            else:
-                self._dim = None
-            logger.info("Loaded %d vectors from %s", len(self._entries), self.storage_path)
-        except Exception as exc:
-            logger.exception("Failed to load SimpleVectorAdapter storage: %s", exc)
-            raise
+        with self.storage_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or not isinstance(data.get("vectors"), list):
+            raise EmbeddingCompatibilityError("Malformed JSON collection")
+        stored = EmbeddingManifest.from_json(data.get(EMBEDDING_MANIFEST_KEY))
+        require_compatible(stored, self.manifest)
+        entries = data["vectors"]
+        checked = validate_collection_vectors([entry["vector"] for entry in entries], stored)
+        self._entries = [
+            _Entry(id=entry["id"], vector=vector, metadata=entry.get("metadata", {}))
+            for entry, vector in zip(entries, checked, strict=True)
+        ]
+        logger.info("Loaded %d vectors from %s", len(self._entries), self.storage_path)
 
     def require_ingestion_persistence(self) -> None:
         """JSON supports explicit persistence even when autosave is disabled."""
@@ -105,15 +118,26 @@ class SimpleVectorAdapter(VectorStoreAdapter):
     def persist(self) -> None:
         """Write current store to disk atomically."""
         with self._lock:
-            tmp = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
             data = {
+                EMBEDDING_MANIFEST_KEY: self.manifest.to_json(),
                 "vectors": [
                     {"id": e.id, "vector": e.vector, "metadata": e.metadata} for e in self._entries
-                ]
+                ],
             }
-            with tmp.open("w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False)
-            tmp.replace(self.storage_path)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.storage_path.parent,
+                prefix=f".{self.storage_path.name}.",
+                delete=False,
+            ) as fh:
+                tmp = Path(fh.name)
+                try:
+                    json.dump(data, fh, ensure_ascii=False)
+                    fh.close()
+                    tmp.replace(self.storage_path)
+                finally:
+                    tmp.unlink(missing_ok=True)
             self._dirty = False
             logger.debug("Persisted %d vectors to %s", len(self._entries), self.storage_path)
 
@@ -143,62 +167,49 @@ class SimpleVectorAdapter(VectorStoreAdapter):
     # API: VectorStoreAdapter
     # --------------------
     def add_documents(
-        self, vectors: List[List[float]], metadatas: List[Dict[str, Any]]
+        self,
+        vectors: List[List[float]],
+        metadatas: List[Dict[str, Any]],
+        *,
+        manifest: EmbeddingManifest | None = None,
     ) -> List[str]:
+        require_compatible(self.manifest, manifest)
         if len(vectors) != len(metadatas):
             raise VectorInsertError(
                 "Vectors and metadatas length mismatch",
                 successful_ids=[],
                 failed_indices=list(range(len(vectors))),
             )
+        vectors = validate_collection_vectors(vectors, self.manifest)
+        if not vectors:
+            return []
+        try:
+            if any(not isinstance(metadata, dict) for metadata in metadatas):
+                raise TypeError("Expected a metadata dict per vector")
+            json.dumps(metadatas, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise VectorInsertError("Invalid JSON vector metadata") from exc
         with self._lock:
-            # Validate dimension consistency
-            for v in vectors:
-                if not isinstance(v, list) or not v:
-                    raise VectorInsertError(
-                        "Invalid vector provided", successful_ids=[], failed_indices=[0]
-                    )
-            vec_dim = len(vectors[0])
-            if self._dim is None:
-                self._dim = vec_dim
-            elif self._dim != vec_dim:
-                raise VectorDimensionMismatch(
-                    f"Incoming dim {vec_dim} does not match store dim {self._dim}"
-                )
-
-            ids: List[str] = []
-            failed_indices: List[int] = []
-            for idx, (vec, meta) in enumerate(zip(vectors, metadatas)):
-                try:
-                    # ensure floats
-                    v = [float(x) for x in vec]
-                    nid = str(uuid.uuid4())
-                    self._entries.append(_Entry(id=nid, vector=v, metadata=meta or {}))
-                    ids.append(nid)
-                except Exception as exc:
-                    logger.exception("Failed to insert vector at index %d: %s", idx, exc)
-                    failed_indices.append(idx)
+            ids = [str(uuid.uuid4()) for _ in vectors]
+            self._entries.extend(
+                _Entry(id=vector_id, vector=vector, metadata=metadata or {})
+                for vector_id, vector, metadata in zip(ids, vectors, metadatas, strict=True)
+            )
             self._dirty = True
             if self.autosave:
                 self.persist()
-            if failed_indices:
-                raise VectorInsertError(
-                    "Partial failure inserting vectors",
-                    successful_ids=ids,
-                    failed_indices=failed_indices,
-                )
             return ids
 
-    def similarity_search(self, query_vector: List[float], top_k: int = 10) -> List[SearchResult]:
-        if not isinstance(query_vector, list) or not query_vector:
-            return []
+    def similarity_search(
+        self,
+        query_vector: List[float],
+        top_k: int = 10,
+        *,
+        manifest: EmbeddingManifest | None = None,
+    ) -> List[SearchResult]:
+        require_compatible(self.manifest, manifest)
+        [query_vector] = validate_collection_vectors([query_vector], self.manifest)
         with self._lock:
-            if self._dim is None:
-                return []
-            if len(query_vector) != self._dim:
-                raise VectorDimensionMismatch(
-                    f"Query vector dim {len(query_vector)} != store dim {self._dim}"
-                )
             scores = []
             for e in self._entries:
                 score = self._cosine(query_vector, e.vector)

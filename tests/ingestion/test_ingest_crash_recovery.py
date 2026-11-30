@@ -23,6 +23,7 @@ from sera.memory.metadata_db import MetadataDB
 from sera.memory.simple_adapter import SimpleVectorAdapter
 from sera.utils.chunker import Chunker
 from tests.ingestion.test_ingest_paper import (
+    TEST_MANIFEST,
     FakeDownloader,
     FakeEmbedder,
     FakePaperMeta,
@@ -32,6 +33,8 @@ from tests.ingestion.test_ingest_paper import (
 
 
 class CrashingEmbedder:
+    manifest = TEST_MANIFEST
+
     async def embed_chunks(self, texts):
         raise RuntimeError("simulated OOM / network loss mid-ingest")
 
@@ -52,8 +55,8 @@ def _pipeline(embedder, db, store):
 async def test_retry_after_midway_failure_completes_ingestion():
     with tempfile.TemporaryDirectory() as d:
         db = MetadataDB(Path(d) / "metadata.db")
-        db.init()
-        store = SimpleVectorAdapter(Path(d) / "vectors.json", autosave=True)
+        db.init(manifest=TEST_MANIFEST)
+        store = SimpleVectorAdapter(Path(d) / "vectors.json", autosave=True, manifest=TEST_MANIFEST)
 
         first = await _pipeline(CrashingEmbedder(), db, store).ingest_paper(FakePaperMeta("p1"))
         assert first.success is False

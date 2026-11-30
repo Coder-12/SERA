@@ -28,14 +28,23 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from sera.configs.config import settings
+from sera.embeddings.manifest import (
+    EmbeddingCompatibilityError,
+    EmbeddingManifest,
+    require_compatible,
+)
 
 from .vector_store_interface import (
+    EMBEDDING_MANIFEST_KEY,
     SearchResult,
-    VectorDimensionMismatch,
+)
+from .vector_store_interface import VectorDimensionMismatch as VectorDimensionMismatch
+from .vector_store_interface import (
     VectorInsertError,
     VectorNotFound,
     VectorStoreAdapter,
     VectorStoreError,
+    validate_collection_vectors,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,12 +52,12 @@ logger = logging.getLogger(__name__)
 # Optional import of chromadb
 try:
     import chromadb
-    from chromadb.config import Settings as ChromaSettings  # type: ignore
+    from chromadb.api.types import validate_metadatas
+    from chromadb.errors import NotFoundError
 
     _HAS_CHROMA = True
 except Exception:
     chromadb = None  # type: ignore
-    ChromaSettings = None  # type: ignore
     _HAS_CHROMA = False
 
 
@@ -82,6 +91,8 @@ class ChromaAdapter(VectorStoreAdapter):
         retry_backoff: float = 1.0,
         *,
         persist_path: str | Path | None = None,
+        manifest: EmbeddingManifest,
+        create: bool = True,
     ):
         if not _HAS_CHROMA:
             raise RuntimeError(
@@ -97,12 +108,19 @@ class ChromaAdapter(VectorStoreAdapter):
         self.retry_attempts = int(retry_attempts)
         self.retry_backoff = float(retry_backoff)
 
+        require_compatible(manifest, manifest)
         self._client = self._init_client()
-        self._collection = self._get_or_create_collection(self.collection_name)
-        self._dim: Optional[int] = None
-        # Try to infer dim if collection has existing embeddings (best-effort)
-        self._infer_dim_from_collection()
+        self._collection = self._get_or_create_collection(self.collection_name, manifest, create)
+        stored = EmbeddingManifest.from_json(
+            (self._collection.metadata or {}).get(EMBEDDING_MANIFEST_KEY)
+        )
+        require_compatible(stored, manifest)
+        self._manifest = stored
         logger.info("ChromaAdapter initialized (collection=%s)", self.collection_name)
+
+    @property
+    def manifest(self) -> EmbeddingManifest:
+        return self._manifest
 
     # -------------------------
     # Initialization helpers
@@ -116,29 +134,13 @@ class ChromaAdapter(VectorStoreAdapter):
             return chromadb.PersistentClient(path=str(self.persist_path))
 
         if self.chroma_api_url:
-            # Attempt to instantiate a REST client using provided URL
             parsed = urlparse(self.chroma_api_url)
-            host = parsed.hostname or "localhost"
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
             use_https = parsed.scheme == "https"
-
-            try:
-                # chorma client Settings signature may vary across versions.
-                settings_obj = ChromaSettings(
-                    chroma_api_impl="rest",
-                    chroma_server_host=host,
-                    chroma_server_http_port=port,
-                    chroma_server_ssl=use_https,
-                )
-                client = chromadb.Client(settings=settings_obj)
-                logger.info("Initialized chromadb REST client to %s", self.chroma_api_url)
-                return client
-            except Exception as exc:
-                logger.warning(
-                    "Failed to initialize chromadb REST client (%s). Falling back to in-process client. Error: %s",
-                    self.chroma_api_url,
-                    exc,
-                )
+            return chromadb.HttpClient(
+                host=parsed.hostname or "localhost",
+                port=parsed.port or (443 if use_https else 80),
+                ssl=use_https,
+            )
 
         # Default: in-process client
         try:
@@ -149,43 +151,17 @@ class ChromaAdapter(VectorStoreAdapter):
             logger.exception("Failed to initialize chromadb in-process client: %s", exc)
             raise
 
-    def _get_or_create_collection(self, name: str):
-        """Create or get collection; set up default metadata fields if needed."""
+    def _get_or_create_collection(self, name: str, manifest: EmbeddingManifest, create: bool):
         try:
-            # create_collection may raise if exists; use get_collection if provided
-            try:
-                collection = self._client.get_collection(name)
-                logger.debug("Using existing collection: %s", name)
-                return collection
-            except Exception:
-                # fallback: create
-                collection = self._client.create_collection(name=name)
-                logger.debug("Created new collection: %s", name)
-                return collection
-        except Exception as exc:
-            logger.exception("Failed to get/create chroma collection '%s': %s", name, exc)
-            raise
-
-    def _infer_dim_from_collection(self):
-        """Best-effort: query a single item to infer vector dim if store not empty."""
-        try:
-            # Try to count and fetch a single vector to infer dimensionality
-            count = self._collection.count() if hasattr(self._collection, "count") else None
-            if count:
-                # query one item by using limit; chroma API differences exist across versions
-                try:
-                    # newer chroma: get(ids=[...]) or query with include
-                    results = self._collection.get(include=["embeddings"], n_results=1)
-                    # results might be dict with 'embeddings' key -> list[list[float]]
-                    emb = results.get("embeddings", [])
-                    if emb and isinstance(emb, list) and emb[0]:
-                        self._dim = len(emb[0])
-                        logger.debug("Inferred vector dim from collection: %d", self._dim)
-                except Exception:
-                    # ignore inference failures
-                    pass
-        except Exception:
-            pass
+            return self._client.get_collection(name, embedding_function=None)
+        except NotFoundError as exc:
+            if not create:
+                raise EmbeddingCompatibilityError("Missing Chroma collection binding") from exc
+            return self._client.create_collection(
+                name=name,
+                metadata={EMBEDDING_MANIFEST_KEY: manifest.to_json()},
+                embedding_function=None,
+            )
 
     # -------------------------
     # Utility: retries
@@ -216,13 +192,18 @@ class ChromaAdapter(VectorStoreAdapter):
     # API implementation
     # -------------------------
     def add_documents(
-        self, vectors: List[List[float]], metadatas: List[Dict[str, Any]]
+        self,
+        vectors: List[List[float]],
+        metadatas: List[Dict[str, Any]],
+        *,
+        manifest: EmbeddingManifest | None = None,
     ) -> List[str]:
         """
         Add vectors and metadata to Chroma in batches. Returns list of IDs in the same order.
 
         Raises VectorDimensionMismatch or VectorInsertError on errors.
         """
+        require_compatible(self.manifest, manifest)
         if len(vectors) != len(metadatas):
             raise VectorInsertError(
                 "Vectors and metadatas must have same length",
@@ -230,17 +211,14 @@ class ChromaAdapter(VectorStoreAdapter):
                 failed_indices=list(range(len(vectors))),
             )
 
+        vectors = validate_collection_vectors(vectors, self.manifest)
         if not vectors:
             return []
 
-        # validate dims
-        vec_dim = len(vectors[0])
-        if self._dim is None:
-            self._dim = vec_dim
-        elif self._dim != vec_dim:
-            raise VectorDimensionMismatch(
-                f"Incoming dimension {vec_dim} != store dimension {self._dim}"
-            )
+        try:
+            validate_metadatas(metadatas)
+        except (TypeError, ValueError) as exc:
+            raise VectorInsertError("Invalid Chroma vector metadata") from exc
 
         generated_ids: List[str] = []
         failed_indices: List[int] = []
@@ -286,17 +264,13 @@ class ChromaAdapter(VectorStoreAdapter):
     # -------------------------
     # Adaptive include detection
     # -------------------------
-    def _detect_query_include(self) -> List[str]:
+    def _detect_query_include(self, query_vector: list[float]) -> List[str]:
         """
         Detect which include fields the Chroma client supports.
         Caches result in self._include_fields.
         """
         if hasattr(self, "_include_fields") and self._include_fields:
             return self._include_fields
-
-        # Use correct embedding dimension for probe
-        probe_dim = self._dim or 384
-        probe_vec = [[0.123] * probe_dim]
 
         candidate_sets = [
             ["embeddings", "metadatas", "documents", "distances"],
@@ -309,7 +283,7 @@ class ChromaAdapter(VectorStoreAdapter):
             try:
                 self._with_retries(
                     self._collection.query,
-                    query_embeddings=probe_vec,
+                    query_embeddings=[query_vector],
                     n_results=1,
                     include=include,
                 )
@@ -351,19 +325,20 @@ class ChromaAdapter(VectorStoreAdapter):
     # -------------------------
     # API: similarity_search
     # -------------------------
-    def similarity_search(self, query_vector: List[float], top_k: int = 10) -> List[SearchResult]:
+    def similarity_search(
+        self,
+        query_vector: List[float],
+        top_k: int = 10,
+        *,
+        manifest: EmbeddingManifest | None = None,
+    ) -> List[SearchResult]:
         """
         Version-adaptive similarity search compatible with all Chroma releases.
         """
-        if not query_vector:
-            return []
+        require_compatible(self.manifest, manifest)
+        [query_vector] = validate_collection_vectors([query_vector], self.manifest)
 
-        if self._dim is not None and len(query_vector) != self._dim:
-            raise VectorDimensionMismatch(
-                f"Query vector dim {len(query_vector)} != store dim {self._dim}"
-            )
-
-        include = self._detect_query_include()
+        include = self._detect_query_include(query_vector)
 
         # Use collection.query or collection.query_by_vector depending on chroma version
         try:

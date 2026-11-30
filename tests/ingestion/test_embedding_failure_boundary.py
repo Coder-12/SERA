@@ -4,7 +4,7 @@ import pytest
 
 from sera.embeddings import embedder as module
 from tests.ingestion.test_f2_recovery import assert_consistent, open_stores, pipeline
-from tests.ingestion.test_ingest_paper import FakeEmbedder, FakePaperMeta
+from tests.ingestion.test_ingest_paper import TEST_MANIFEST, FakeEmbedder, FakePaperMeta
 
 
 @pytest.mark.asyncio
@@ -23,24 +23,26 @@ async def test_invalid_embeddings_fail_before_vector_insertion(tmp_path, monkeyp
     async def invalid(texts):
         n = len(texts)
         assert n > 1
-        batch = [[float(i), 1.0] for i in range(n)]
+        batch = [[float(i), 1.0, 0.0] for i in range(n)]
         if kind == "empty":
             return []
         if kind == "short":
             return batch[:-1]
         if kind == "excess":
-            return batch + [[2.0, 1.0]]
+            return batch + [[2.0, 1.0, 0.0]]
         batch[-1] = {
             "empty-vector": [],
             "dimension": [1.0],
-            "nan": [float("nan"), 0.0],
-            "inf": [0.0, float("inf")],
-            "text": ["123", 0.0],
-            "bool": [True, 0.0],
+            "nan": [float("nan"), 0.0, 0.0],
+            "inf": [0.0, float("inf"), 0.0],
+            "text": ["123", 0.0, 0.0],
+            "bool": [True, 0.0, 0.0],
         }[kind]
         return batch
 
-    attempt.embedder = type("TestEmbedder", (), {"embed_chunks": staticmethod(invalid)})()
+    attempt.embedder = type(
+        "TestEmbedder", (), {"embed_chunks": staticmethod(invalid), "manifest": TEST_MANIFEST}
+    )()
     result = await attempt.ingest_paper(FakePaperMeta("target"))
     assert not result.success and "Embedding failed" in result.message
     add.assert_not_called()

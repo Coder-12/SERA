@@ -7,12 +7,14 @@ from sera.ingestion.pipeline import IngestionPipeline
 from sera.memory.metadata_db import MetadataDB
 from sera.memory.simple_adapter import SimpleVectorAdapter
 from sera.utils.chunker import Chunker, PageData
+from tests.embedding_fixtures import synthetic_manifest
 
 
 def test_researcher_runs(tmp_path):
+    manifest = synthetic_manifest(2)
     metadata = MetadataDB(tmp_path / "metadata.sqlite")
-    metadata.init()
-    vectors = SimpleVectorAdapter(tmp_path / "vectors.json")
+    metadata.init(manifest=manifest)
+    vectors = SimpleVectorAdapter(tmp_path / "vectors.json", manifest=manifest)
     paper = PaperMeta(
         paper_id="test-001", title="Test", abstract="", pdf_url="https://example.test/paper.pdf"
     )
@@ -21,7 +23,8 @@ def test_researcher_runs(tmp_path):
     downloader = SimpleNamespace(fetch=AsyncMock(return_value=tmp_path / "paper.pdf"))
     parser = SimpleNamespace(parse=AsyncMock(return_value=[page]))
     embedder = SimpleNamespace(
-        embed_chunks=AsyncMock(side_effect=lambda texts: [[1.0, 0.0] for _ in texts])
+        manifest=manifest,
+        embed_chunks=AsyncMock(side_effect=lambda texts: [[1.0, 0.0] for _ in texts]),
     )
     agent = IngestionPipeline(
         retriever,

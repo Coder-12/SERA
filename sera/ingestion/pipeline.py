@@ -51,6 +51,7 @@ except Exception:
 
 
 from sera.configs.config import settings
+from sera.embeddings.manifest import EmbeddingManifest, require_compatible
 from sera.embeddings.validation import validate_embeddings
 from sera.memory.metadata_db import PaperRecord
 
@@ -141,12 +142,18 @@ class IngestionPipeline:
     # -------------------------
     # Public ingestion APIs
     # -------------------------
+    def _require_compatible_storage(self, producer: EmbeddingManifest) -> None:
+        self.vector_store.require_ingestion_persistence()
+        require_compatible(self.vector_store.manifest, producer)
+        self.metadata_db.require_embedding_manifest(producer)
+
     async def ingest_query(
         self, query: str, max_results: int = 5, *, force: bool = False
     ) -> IngestReport:
         """
         Search arXiv and ingest papers returned by the query.
         """
+        await asyncio.to_thread(self._require_compatible_storage, self.embedder.manifest)
         start_time = time.time()
         logger.info("Ingest query started: query=%s max_results=%d", query, max_results)
         try:
@@ -207,6 +214,7 @@ class IngestionPipeline:
         """
         Fetch metadata for each id using retriever.fetch_metadata and ingest them.
         """
+        await asyncio.to_thread(self._require_compatible_storage, self.embedder.manifest)
         tasks = []
         for pid in ids:
             try:
@@ -284,7 +292,9 @@ class IngestionPipeline:
         logger.info("Starting ingestion for paper_id=%s title=%s", pid, title)
 
         try:
-            self.vector_store.require_ingestion_persistence()
+            embedder = self.embedder
+            manifest = embedder.manifest
+            await asyncio.to_thread(self._require_compatible_storage, manifest)
             existing = await asyncio.to_thread(self.metadata_db.find_paper, pid)
             if existing and existing.status == "complete" and not force:
                 result.success = True
@@ -448,8 +458,8 @@ class IngestionPipeline:
             texts = [getattr(ch, "text", "") or "" for ch in chunks]
             try:
                 async with self.embed_sem:
-                    raw_embeddings = await self.embedder.embed_chunks(texts)
-                embeddings = validate_embeddings(raw_embeddings, len(chunks))
+                    raw_embeddings = await embedder.embed_chunks(texts)
+                embeddings = validate_embeddings(raw_embeddings, len(chunks), manifest.dimension)
             except Exception as exc:
                 # Backend exceptions may contain configuration or request details.
                 message = f"Embedding failed for {pid} ({type(exc).__name__})"
@@ -474,7 +484,7 @@ class IngestionPipeline:
                     metadatas.append(md)
 
                 added_ids = await asyncio.to_thread(
-                    self.vector_store.add_documents, embeddings, metadatas
+                    self.vector_store.add_documents, embeddings, metadatas, manifest=manifest
                 )
                 vector_ids = list(added_ids or [])
             except Exception as exc:

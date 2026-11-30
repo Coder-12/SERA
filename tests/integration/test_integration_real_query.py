@@ -53,15 +53,18 @@ async def run_real_integration(adapter: str = "chroma") -> None:
     """Run against a disposable, explicitly selected storage pair."""
     with TemporaryDirectory(prefix="sera-real-query-") as directory:
         root = Path(directory)
-        metadata_db, vector_store = open_ingestion_storage(adapter, root)
+        embedder = Embedder(cfg=EmbedderConfig(model_name="all-MiniLM-L6-v2"))
+        metadata_db, vector_store = open_ingestion_storage(
+            adapter, root, manifest=embedder.manifest
+        )
         try:
-            await _run_real_integration(root, metadata_db, vector_store)
+            await _run_real_integration(root, metadata_db, vector_store, embedder)
         finally:
             vector_store.close()
             metadata_db.close()
 
 
-async def _run_real_integration(root, metadata_db, vector_store) -> None:
+async def _run_real_integration(root, metadata_db, vector_store, embedder) -> None:
     print("\n[TEST] Starting Real ArXiv Integration Test...")
 
     # --- 1️⃣ Instantiate components ---
@@ -71,7 +74,6 @@ async def _run_real_integration(root, metadata_db, vector_store) -> None:
     downloader = PDFDownloader(base_dir=root / "pdfs")
     parser = PDFParser()
     chunker = Chunker(chunk_tokens=512, overlap_tokens=50)
-    embedder = Embedder(cfg=EmbedderConfig(model_name="all-MiniLM-L6-v2"))
 
     # --- 2️⃣ Assemble the IngestionPipeline ---
     agent = IngestionPipeline(

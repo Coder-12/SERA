@@ -8,16 +8,23 @@ import logging
 import math
 from dataclasses import dataclass
 from numbers import Real
+from pathlib import Path
 from typing import Iterable
 
 from sera.configs.config import settings
+from sera.embeddings.manifest import EmbeddingManifest
 from sera.embeddings.validation import EmbeddingError, validate_embeddings
 
 logger = logging.getLogger(__name__)
 
+_MINILM = "sentence-transformers/all-MiniLM-L6-v2"
+_MINILM_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+_SHIM = EmbeddingManifest("shim", "sera-sha256", "1", 384, "l2")
+
 _ST_IMPORT_ERROR = None
 try:
     from sentence_transformers import SentenceTransformer
+    from sentence_transformers.models import Normalize, Pooling, Transformer
 
     _HAS_ST = True
 except Exception as exc:
@@ -64,6 +71,12 @@ class Embedder:
                     "Sentence Transformers dependency is unavailable"
                 ) from _ST_IMPORT_ERROR
             self._init_sentence_transformer()
+        else:
+            self._manifest = _SHIM
+
+    @property
+    def manifest(self) -> EmbeddingManifest:
+        return self._manifest
 
     def _batch_policy(self) -> tuple[int, int, float]:
         batch_size, attempts, backoff = (
@@ -88,11 +101,29 @@ class Embedder:
         try:
             device = self._resolve_device(self.cfg.device)
             logger.info("Loading SentenceTransformer")
-            self._model = SentenceTransformer(self.cfg.model_name)
+            if self.cfg.model_name not in ("all-MiniLM-L6-v2", _MINILM) or Path(_MINILM).exists():
+                raise ValueError("Only the pinned MiniLM repository is supported")
+            self._model = SentenceTransformer(_MINILM, revision=_MINILM_REVISION)
+            self._manifest = self._identify_model()
             if _HAS_TORCH and device != "cpu":
                 self._model.to(device)
         except Exception as exc:
             raise EmbeddingError("Failed to initialize SentenceTransformer") from exc
+
+    def _identify_model(self) -> EmbeddingManifest:
+        modules = list(self._model.children())
+        if [type(module) for module in modules] != [Transformer, Pooling, Normalize]:
+            raise ValueError("Unexpected MiniLM module layout")
+        config = modules[0].auto_model.config
+        if config._commit_hash != _MINILM_REVISION or config._name_or_path != _MINILM:
+            raise ValueError("Loaded MiniLM artifact identity cannot be verified")
+        return EmbeddingManifest(
+            "sentence-transformers",
+            _MINILM,
+            _MINILM_REVISION,
+            self._model.get_sentence_embedding_dimension(),
+            "l2",
+        )
 
     @staticmethod
     def _resolve_device(device_cfg: str) -> str:
@@ -115,7 +146,6 @@ class Embedder:
 
         batch_size, attempts, initial_delay = self._batch_policy()
         results = []
-        dimension = None
         for offset in range(0, len(inputs), batch_size):
             batch = inputs[offset : offset + batch_size]
             delay = initial_delay
@@ -137,8 +167,7 @@ class Embedder:
                 else:
                     break
 
-            vectors = validate_embeddings(raw, len(batch), dimension)
-            dimension = len(vectors[0])
+            vectors = validate_embeddings(raw, len(batch), self.manifest.dimension)
             results.extend(vectors)
         return results
 
@@ -151,8 +180,9 @@ class Embedder:
         )
         return embeddings.tolist() if hasattr(embeddings, "tolist") else embeddings
 
-    def _shim_embed(self, text: str, dim: int = 384) -> list[float]:
+    def _shim_embed(self, text: str) -> list[float]:
         """Produce a deterministic vector for the explicitly selected test backend."""
+        dim = self.manifest.dimension
         digest = hashlib.sha256(text.encode("utf-8")).digest()
         vector = [float(digest[i % len(digest)]) / 255.0 for i in range(dim)]
         norm = math.sqrt(sum(x * x for x in vector))

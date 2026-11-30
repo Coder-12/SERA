@@ -37,6 +37,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,7 +45,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 2
+from sera.embeddings.manifest import (
+    EmbeddingCompatibilityError,
+    EmbeddingManifest,
+    require_compatible,
+)
+
+_SCHEMA_VERSION = 3
+_MANIFEST_COLUMNS = (("id", "INTEGER", 0, 1), ("manifest", "TEXT", 1, 0))
 # Each declaration is (name, type, NOT NULL flag, primary key position).
 _LEGACY_COLUMNS = {
     "papers": (
@@ -141,13 +149,27 @@ class MetadataDB:
     # -------------------------
     # Initialization / schema
     # -------------------------
-    def init(self) -> None:
-        """Create or migrate the schema atomically, leaving historical full text unknown."""
+    def init(self, *, manifest: EmbeddingManifest | None = None) -> None:
+        """Migrate atomically. A manifest may bind only a newly created catalog."""
+        fresh = not self.db_path.exists()
         conn = self._conn()
         try:
             # Serializes version inspection and migration across initializers.
             conn.execute("BEGIN IMMEDIATE")
             self._initialize_schema(conn)
+            if manifest is not None:
+                require_compatible(manifest, manifest)
+                if fresh and self._read_embedding_manifest(conn) is None:
+                    if any(
+                        conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                        for table in _LEGACY_COLUMNS
+                    ):
+                        raise EmbeddingCompatibilityError("Cannot bind a nonempty catalog")
+                    conn.execute(
+                        "INSERT INTO embedding_manifest VALUES (1, ?)", (manifest.to_json(),)
+                    )
+                else:
+                    require_compatible(manifest, self._read_embedding_manifest(conn))
             conn.execute("COMMIT")
         except Exception:
             if conn.in_transaction:
@@ -172,7 +194,7 @@ class MetadataDB:
             if len(versions) != 1 or versions[0]["id"] != 1:
                 raise RuntimeError("Invalid metadata schema version table")
             version = versions[0]["version"]
-            if version not in (1, _SCHEMA_VERSION):
+            if version not in (1, 2, _SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported metadata schema version: {version}")
 
         if not tables:
@@ -183,7 +205,7 @@ class MetadataDB:
         for table, columns in _LEGACY_COLUMNS.items():
             if version >= 1 and table == "chunks":
                 columns = (*columns, ("text", "TEXT", 0, 0))
-            if version == 2 and table == "papers":
+            if version >= 2 and table == "papers":
                 columns = (*columns, ("status", "TEXT", 1, 0))
             MetadataDB._validate_columns(conn, table, columns)
 
@@ -218,7 +240,50 @@ class MetadataDB:
                 "ALTER TABLE papers ADD COLUMN status TEXT NOT NULL DEFAULT 'pending' "
                 "CHECK (status IN ('pending', 'complete'))"
             )
+        if version < 3:
+            conn.execute(
+                "CREATE TABLE embedding_manifest ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), manifest TEXT NOT NULL)"
+            )
             conn.execute("UPDATE schema_version SET version = ? WHERE id = 1", (_SCHEMA_VERSION,))
+        MetadataDB._read_embedding_manifest(conn)
+
+    @staticmethod
+    def _read_embedding_manifest(conn: sqlite3.Connection) -> EmbeddingManifest | None:
+        MetadataDB._validate_columns(conn, "embedding_manifest", _MANIFEST_COLUMNS)
+        rows = conn.execute("SELECT id, manifest FROM embedding_manifest").fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1 or rows[0]["id"] != 1:
+            raise EmbeddingCompatibilityError("Invalid catalog embedding manifest binding")
+        return EmbeddingManifest.from_json(rows[0]["manifest"])
+
+    def require_embedding_manifest(self, manifest: EmbeddingManifest) -> None:
+        """Verify a persisted catalog binding without creating or migrating any catalog."""
+        try:
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                self._validate_columns(conn, "schema_version", _VERSION_COLUMNS)
+                versions = [
+                    tuple(row) for row in conn.execute("SELECT id, version FROM schema_version")
+                ]
+                if versions != [(1, _SCHEMA_VERSION)]:
+                    raise EmbeddingCompatibilityError(
+                        "Catalog has no supported embedding manifest binding"
+                    )
+                require_compatible(manifest, self._read_embedding_manifest(conn))
+                # The version check ensures this validates without running any migration.
+                self._initialize_schema(conn)
+        except EmbeddingCompatibilityError:
+            raise
+        except (sqlite3.Error, RuntimeError) as exc:
+            raise EmbeddingCompatibilityError("Cannot verify catalog embedding manifest") from exc
+
+    def get_embedding_manifest(self) -> EmbeddingManifest | None:
+        with closing(self._conn()) as conn:
+            return self._read_embedding_manifest(conn)
 
     @staticmethod
     def _validate_columns(
@@ -277,8 +342,8 @@ class MetadataDB:
             """
         )
 
-    async def async_init(self) -> None:
-        await asyncio.to_thread(self.init)
+    async def async_init(self, *, manifest: EmbeddingManifest | None = None) -> None:
+        await asyncio.to_thread(self.init, manifest=manifest)
 
     # -------------------------
     # Paper operations

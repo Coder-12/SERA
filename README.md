@@ -17,7 +17,7 @@ Built means implementation exists, not that production reliability or performanc
 | Ingestion orchestration | Built | Single-process asyncio, dependency injection, bounded concurrency per stage and per-paper failure results |
 | Vector adapters and SQLite metadata | Built | Chroma and JSON adapters; SQLite WAL, foreign keys and explicit per-operation transactions |
 | API health endpoint | Built | FastAPI `/health` only; not a research endpoint |
-| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2 recovers pending ingestion. F3 rejects failed or malformed embeddings. F4 removes the obsolete OpenAI embedding backend. F5 provenance remains unresolved. |
+| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2 recovers pending ingestion. F3 rejects failed or malformed embeddings. F4 removes the obsolete OpenAI embedding backend. F5 enforces collection embedding manifests. Historical vectors have unknown provenance. |
 | Global arXiv rate limiter and ingestion benchmark | In progress | Required foundation work; no verified throughput or latency claims |
 | Research query path and LLM orchestration | Planned | Evidence retrieval, planner, code executor, critic, synthesis and checkpoint/resume |
 | Memory, on-demand ingestion and sandboxed code execution | Planned | Agent-level tools and isolated memory |
@@ -32,7 +32,7 @@ Built means implementation exists, not that production reliability or performanc
 | F2 | Pending ingestion is retried within the same metadata and persistent vector-store pair. Force replaces a paper's previous set. The protocol covers process interruption in the single-event-loop ingestion model. |
 | F3 | Embedding failures and malformed outputs stop ingestion before vector insertion. Deterministic shim vectors require explicit test configuration. |
 | F4 | The obsolete OpenAI embedding backend has been removed. Requests selecting it fail at startup. |
-| F5 | Vector stores have no enforced embedding-model provenance; dimension checks alone do not prevent mixed-model vectors. |
+| F5 | New storage pairs require a matching producer, SQLite and collection manifest. Historical unbound pairs require operator review. |
 
 Completion verifies chunk/vector links and acknowledged persistence in the configured store pair. Corpus construction for evaluation still depends on the remaining foundation repairs, including embedding correctness and provenance.
 
@@ -67,7 +67,7 @@ sera-ingest-query --query "state space models" --max-results 1 --adapter simple
 
 The ingestion command contacts arXiv, downloads a PDF, and may download the local embedding model on first use. A global arXiv rate limiter is not yet implemented; avoid bulk ingestion until the foundation repairs are complete.
 
-The default embedding backend is local Sentence Transformers. Set `EMBED_BACKEND=shim` only for tests that need deterministic synthetic vectors. Embedding failures and malformed vectors stop ingestion before vector insertion. Future LLM provider selection is governed separately under D3.
+The default embedding backend is local Sentence Transformers. Set `EMBED_BACKEND=shim` only for tests that need deterministic synthetic vectors. Embedding failures and malformed vectors stop ingestion before vector insertion. Future LLM provider selection is governed separately under D3. Local ingestion pins the verified MiniLM revision. Use a separate storage pair for a different embedding space, including the test shim.
 
 ## Test
 

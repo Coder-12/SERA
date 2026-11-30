@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.embedding_fixtures import synthetic_manifest
+
 
 # ----------------------------------------------------------
 # Mock PaperMeta (aligned with your retriever_arxiv_real.py)
@@ -89,18 +91,26 @@ class MockChunker:
         ]
 
 
+TEST_MANIFEST = synthetic_manifest(4)
+
+
 class MockEmbedder:
+    manifest = TEST_MANIFEST
+
     async def embed_chunks(self, texts):
         # return deterministic vectors (length 4)
         return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
 
 
 class MockVectorStore:
+    manifest = TEST_MANIFEST
+
     def __init__(self):
         self.data = []
         self.persist_called = False
 
-    def add_documents(self, vectors, metadatas):
+    def add_documents(self, vectors, metadatas, *, manifest):
+        assert manifest == self.manifest
         ids = []
         for v, md in zip(vectors, metadatas):
             vid = f"vec-{len(self.data)}"
@@ -130,6 +140,9 @@ class MockMetadataDB:
         self.papers = {}
         self.chunks = {}
         self.links = []
+
+    def require_embedding_manifest(self, manifest):
+        assert manifest == TEST_MANIFEST
 
     # Simulate paper record lookup for idempotency
     def find_paper(self, pid):
