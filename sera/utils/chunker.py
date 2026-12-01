@@ -88,11 +88,14 @@ class Chunker:
         overlap_tokens: int = 50,
         tokenizer_model: str = "cl100k_base",
         min_chunk_chars: int = 150,
+        *,
+        strict_tokenizer: bool = False,
     ):
         self.chunk_tokens = chunk_tokens
         self.overlap_tokens = min(overlap_tokens, chunk_tokens // 2)
         self.tokenizer_model = tokenizer_model
         self.min_chunk_chars = min_chunk_chars
+        self._strict_tokenizer = strict_tokenizer
 
         # Load tokenizer if possible
         if _HAS_TIKTOKEN:
@@ -105,6 +108,8 @@ class Chunker:
         else:
             logger.warning("tiktoken not installed. Falling back to regex tokenization.")
             self._tokenizer = None
+        if strict_tokenizer and self._tokenizer is None:
+            raise RuntimeError(f"Genuine {tokenizer_model} tokenizer is required")
 
     # -----------------------------------------------------------------------
     # Public API
@@ -181,6 +186,8 @@ class Chunker:
             try:
                 return self._tokenizer.encode(text, disallowed_special=())
             except Exception as exc:
+                if self._strict_tokenizer:
+                    raise
                 logger.warning("Tokenizer encode failed: %s", exc)
         # Fallback regex tokenization (approximate)
         return [i for i, _ in enumerate(re.findall(r"\S+", text))]
@@ -190,6 +197,8 @@ class Chunker:
             try:
                 return self._tokenizer.decode(token_ids)
             except Exception as exc:
+                if self._strict_tokenizer:
+                    raise
                 logger.warning("Tokenizer decode failed: %s", exc)
         # Fallback: since we used fake token IDs, just return placeholder
         return " ".join(["token"] * len(token_ids))

@@ -33,7 +33,9 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 # Use the current retriever type or a local fallback for typing.
@@ -64,6 +66,28 @@ _PAPER_LOCKS: dict[tuple[object, object, str], tuple[asyncio.Lock, int]] = {}
 # Result dataclasses
 # -------------------------
 @dataclass
+class PaperTimings:
+    """Optional per-paper timing record. Transitions stop the prior stage."""
+
+    clock: Callable[[], int] = time.perf_counter_ns
+    stage_ns: dict[str, int] = field(default_factory=dict)
+    last_stage: str | None = None
+    pdf_path: Path | None = None
+    pages: int | None = None
+    _started: int | None = field(default=None, init=False, repr=False)
+
+    def transition(self, stage: str | None) -> None:
+        now = self.clock()
+        if self.last_stage is not None and self._started is not None:
+            self.stage_ns[self.last_stage] = (
+                self.stage_ns.get(self.last_stage, 0) + now - self._started
+            )
+        self._started = now if stage is not None else None
+        if stage is not None:
+            self.last_stage = stage
+
+
+@dataclass
 class PaperIngestResult:
     paper_id: str
     title: Optional[str] = None
@@ -74,6 +98,7 @@ class PaperIngestResult:
     vector_ids: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     duration_seconds: float = 0.0
+    skipped: bool = False
 
 
 @dataclass
@@ -235,7 +260,7 @@ class IngestionPipeline:
         return results
 
     async def ingest_paper(
-        self, paper_meta: PaperMeta, *, force: bool = False
+        self, paper_meta: PaperMeta, *, force: bool = False, timings: PaperTimings | None = None
     ) -> PaperIngestResult:
         """
         Ingest a single paper end-to-end:
@@ -263,7 +288,9 @@ class IngestionPipeline:
         _PAPER_LOCKS[key] = (lock, users + 1)
         try:
             async with lock:
-                work = asyncio.create_task(self._ingest_paper(paper_meta, pid, force, start_time))
+                work = asyncio.create_task(
+                    self._ingest_paper(paper_meta, pid, force, start_time, timings)
+                )
                 try:
                     return await asyncio.shield(work)
                 except asyncio.CancelledError:
@@ -277,6 +304,8 @@ class IngestionPipeline:
                     work.result()
                     raise
         finally:
+            if timings is not None:
+                timings.transition(None)
             _, users = _PAPER_LOCKS[key]
             if users == 1:
                 del _PAPER_LOCKS[key]
@@ -284,13 +313,20 @@ class IngestionPipeline:
                 _PAPER_LOCKS[key] = (lock, users - 1)
 
     async def _ingest_paper(
-        self, paper_meta: PaperMeta, pid: str, force: bool, start_time: float
+        self,
+        paper_meta: PaperMeta,
+        pid: str,
+        force: bool,
+        start_time: float,
+        timings: PaperTimings | None,
     ) -> PaperIngestResult:
         title = getattr(paper_meta, "title", None)
         result = PaperIngestResult(paper_id=pid, title=title)
 
         logger.info("Starting ingestion for paper_id=%s title=%s", pid, title)
 
+        if timings is not None:
+            timings.transition("storage")
         try:
             embedder = self.embedder
             manifest = embedder.manifest
@@ -298,6 +334,7 @@ class IngestionPipeline:
             existing = await asyncio.to_thread(self.metadata_db.find_paper, pid)
             if existing and existing.status == "complete" and not force:
                 result.success = True
+                result.skipped = True
                 result.message = f"Paper {pid} already ingested; skipping (force=False)"
                 return result
 
@@ -335,6 +372,8 @@ class IngestionPipeline:
                     raise RuntimeError(f"Vector cleanup did not remove all vectors for {pid}")
                 await asyncio.to_thread(self.metadata_db.clear_paper_chunks, pid)
 
+            if timings is not None:
+                timings.transition("download")
             async with self.download_sem:
                 try:
                     pdf_path = await self.downloader.fetch(pid, pdf_url, force=force)
@@ -346,6 +385,9 @@ class IngestionPipeline:
                     result.errors.append(msg)
                     return result
 
+            if timings is not None:
+                timings.pdf_path = Path(pdf_path)
+                timings.transition("parse")
             # 2) Parse (bounded concurrency, CPU-bound => to_thread inside parser)
             pages = []
             async with self.parse_sem:
@@ -359,6 +401,8 @@ class IngestionPipeline:
                     result.errors.append(msg)
                     return result
 
+            if timings is not None:
+                timings.pages = len(pages)
             if not pages:
                 msg = f"No pages/text extracted for {pid}"
                 logger.warning(msg)
@@ -367,6 +411,8 @@ class IngestionPipeline:
                 result.errors.append(msg)
                 return result
 
+            if timings is not None:
+                timings.transition("chunk")
             # 3) Chunk
             try:
                 chunks = await self.chunker.chunk(pid, pages)
@@ -388,6 +434,8 @@ class IngestionPipeline:
 
             result.n_chunks = len(chunks)
 
+            if timings is not None:
+                timings.transition("storage")
             # 4) Reserve chunk records in metadata DB (idempotent insert)
             chunk_records = []
             for ch in chunks:
@@ -454,6 +502,8 @@ class IngestionPipeline:
             ):
                 raise RuntimeError(f"Expected chunk IDs were not reserved for paper {pid}")
 
+            if timings is not None:
+                timings.transition("embed")
             # 5) Embedding (bounded concurrency)
             texts = [getattr(ch, "text", "") or "" for ch in chunks]
             try:
@@ -469,6 +519,8 @@ class IngestionPipeline:
                 result.duration_seconds = time.time() - start_time
                 return result
 
+            if timings is not None:
+                timings.transition("storage")
             # 6) Insert vectors into vector store in batches
             vector_ids: List[str] = []
             try:
@@ -509,6 +561,8 @@ class IngestionPipeline:
                 )
             await asyncio.to_thread(self.vector_store.persist)
             await asyncio.to_thread(self.metadata_db.mark_complete, pid, links)
+            if timings is not None:
+                timings.transition(None)
 
             result.n_vectors = len(vector_ids)
             result.success = True

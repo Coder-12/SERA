@@ -5,11 +5,11 @@
 SERA currently implements a Python research-paper ingestion pipeline: retrieve arXiv papers, download and parse PDFs, split text into token-sized chunks, and store embeddings with paper metadata.
 Its command-line scripts ingest a search query or a paper ID. They support a JSON-backed vector store or Chroma, with SQLite for metadata.
 
-The research agent is the planned system, not a capability of the current ingestion implementation. This baseline is not yet suitable for building a trusted evaluation corpus.
+The research agent is the planned system, not a capability of the current ingestion implementation. The repaired ingestion foundation has a verified five-paper benchmark; the evaluation corpus and agent are not yet built.
 
 ## Project status
 
-Built means implementation exists, not that production reliability or performance has been established. In progress identifies foundation work that still requires repair; it does not mean a fix has landed.
+Built means implementation exists, not that production reliability or performance has been established. Measured identifies a bounded workload with recorded results; it does not imply production readiness.
 
 | Capability | Status | Current scope |
 | --- | --- | --- |
@@ -17,9 +17,9 @@ Built means implementation exists, not that production reliability or performanc
 | Ingestion orchestration | Built | Single-process asyncio, dependency injection, bounded concurrency per stage and per-paper failure results |
 | Vector adapters and SQLite metadata | Built | Chroma and JSON adapters; SQLite WAL, foreign keys and explicit per-operation transactions |
 | API health endpoint | Built | FastAPI `/health` only; not a research endpoint |
-| Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2 recovers pending ingestion. F3 rejects failed or malformed embeddings. F4 removes the obsolete OpenAI embedding backend. F5 enforces collection embedding manifests. Historical vectors have unknown provenance. |
+| Corpus integrity and embedding reliability | Built | F1 stores new chunk text. F2 recovers pending ingestion. F3 rejects failed or malformed embeddings. F4 removes the obsolete OpenAI embedding backend. F5 enforces collection embedding manifests. Historical vectors have unknown provenance. |
 | Global arXiv rate limiter | Built | Metadata and arXiv PDF requests share one active attempt and a minimum three-second start interval |
-| Ingestion benchmark | Pending | No verified throughput or latency measurements |
+| Ingestion benchmark | Measured | 5/5 verified papers, 300 vectors, 10.136 papers/min in one sequential Apple M1 workload; see [benchmark results and limits](docs/benchmarks.md) |
 | Research query path and LLM orchestration | Planned | Evidence retrieval, planner, code executor, critic, synthesis and checkpoint/resume |
 | Memory, on-demand ingestion and sandboxed code execution | Planned | Agent-level tools and isolated memory |
 | Evaluation, observability, optimization and deployment | Planned | Calibrated evaluation, fault-tolerance testing and measured results |
@@ -35,7 +35,7 @@ Built means implementation exists, not that production reliability or performanc
 | F4 | The obsolete OpenAI embedding backend has been removed. Requests selecting it fail at startup. |
 | F5 | New storage pairs require a matching producer, SQLite and collection manifest. Historical unbound pairs require operator review. |
 
-Completion verifies chunk/vector links and acknowledged persistence in the configured store pair. Corpus construction for evaluation still depends on the remaining foundation repairs, including embedding correctness and provenance.
+Completion verifies chunk/vector links and acknowledged persistence in the configured store pair. The five specified foundation repairs and limiter are locally accepted; benchmark documentation records the measured baseline. Corpus construction remains gated by Phase 0.3 exit and the Phase 1 evaluation protocol.
 
 ## Install
 
