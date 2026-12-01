@@ -15,13 +15,40 @@ The ingestion pipeline is dependency-injected and uses single-process asyncio wi
 
 | Area | Current source | Status at baseline |
 | --- | --- | --- |
-| arXiv retrieval | `sera/ingestion/arxiv_retriever.py` | Implemented retrieval client; global rate limiter required |
+| arXiv retrieval | `sera/ingestion/arxiv_retriever.py` | Search and metadata lookup share network admission with arXiv PDF requests |
 | PDF download, parse, chunk | `sera/services/pdf_downloader.py`, `sera/parsers/pdf_parser.py`, `sera/utils/chunker.py` | Implemented |
 | Ingestion and embeddings | `sera/ingestion/pipeline.py`, `sera/embeddings/embedder.py` | Full chunk text stored in SQLite for new ingestion. Embedding failures stop ingestion before vector insertion. Collection compatibility is enforced by the embedding manifest. |
 | Metadata and vector adapters | `sera/memory/metadata_db.py`, `sera/memory/chroma_adapter.py`, `sera/memory/simple_adapter.py` | Process-restart recovery verified with disposable JSON and local Chroma stores. Corpus integrity remains open. |
 | API and orchestrator | `sera/api/api_server.py`, `sera/orchestrator/langgraph_dag.py` | Health endpoint implemented; research orchestration planned |
 
 Metadata schema version 1 stores full text for newly ingested chunks. Legacy preview-only rows retain their previews and have unknown full text. Schema version 2 tracks pending and complete papers. Pending retries clear paper-scoped vector state before rebuilding. Sentence Transformers runs locally by default. The deterministic shim requires explicit test configuration. Embedding failures and malformed results stop ingestion before vector insertion. F4 removed the OpenAI embedding backend. D3 governs future LLM provider selection independently. See [README limitations](../README.md#known-foundation-limitations) and §13 Phase 0.3 of the design. SQLite per-operation transactions do not establish atomicity across SQLite and the vector store. Ingestion checks persistent-backend capability before writing. Completion separately checks the persisted vector and link state. The historical shared catalog requires an explicit ownership decision before migration or rebuild.
+
+### arXiv request admission
+
+The arXiv legacy API policy, verified on December 1, 2026, calls for at least three seconds
+between requests, one connection at a time, and coordination across the operator's machines.
+SERA conservatively applies the same admission rule to automated arXiv PDF requests.
+The three-second interval is a legacy API requirement and SERA's engineering policy for PDFs.
+[API terms and rate limits](https://info.arxiv.org/help/api/tou.html#rate-limits) ·
+[Bulk access guidance](https://info.arxiv.org/help/bulk_data.html#play-nice)
+
+One process-local limiter admits metadata search, ID lookups and their retries, together with
+each PDF attempt or redirect hop whose destination is `arxiv.org` or a subdomain. It uses a
+monotonic clock and serializes applicable requests until the response and connection resources
+are released. Cached PDFs and PDF hops to other hosts bypass this admission rule. Retry backoff
+and the existing parser and embedding concurrency remain separate. Cancellation drains the
+admitted attempt and propagates to the caller. If transport cleanup fails and release cannot be
+confirmed, the limiter diagnoses the failure and rejects further applicable requests in that process.
+On the pinned HTTPX/httpcore transport, an unclassified error before response handoff can be
+an internal close failure. The limiter blocks admission for that case as well. A successful
+subsequent client close cannot confirm release of an already detached connection. Typed request
+errors such as timeouts and connect failures retain their retry path when cleanup succeeds.
+This classification covers the supported transport and does not verify arbitrary custom transports
+or every underlying socket failure.
+
+The supported runtime is one active asyncio event loop per SERA process. A subsequent loop can
+take over after the previous one closes, with the previous start timestamp retained. Independent
+processes, machines and other applications require operator coordination.
 
 ### Embedding manifests
 

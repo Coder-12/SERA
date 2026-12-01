@@ -18,11 +18,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import xml.etree.ElementTree as ET
+from contextlib import aclosing
 from typing import List, Optional
 from urllib.parse import urlencode
 
 import httpx
 from pydantic import BaseModel
+
+from sera.services.arxiv_rate_limiter import ARXIV_HTTP_LIMITS, send_one
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,12 @@ class ArxivRetriever:
         self.backoff_factor = backoff_factor
         self.http_headers = http_headers or {"User-Agent": "SERA-Arxiv-Retriever/1.0"}
 
+    @staticmethod
+    async def _read_text(response: httpx.Response) -> str:
+        await response.aread()
+        response.raise_for_status()
+        return response.text
+
     async def _get_text_with_retry(self, url: str) -> str:
         """
         Perform an HTTP GET with simple exponential backoff retry.
@@ -72,12 +81,15 @@ class ArxivRetriever:
         last_exc: Optional[Exception] = None
         while attempt < self.max_retries:
             try:
-                async with httpx.AsyncClient(
-                    timeout=self.timeout_seconds, headers=self.http_headers
+                async with aclosing(
+                    httpx.AsyncClient(
+                        timeout=self.timeout_seconds,
+                        headers=self.http_headers,
+                        limits=ARXIV_HTTP_LIMITS,
+                    )
                 ) as client:
-                    response = await client.get(url)
-                    response.raise_for_status()  # raise if not 200 OK !
-                    return response.text
+                    request = client.build_request("GET", url)
+                    return await send_one(client, request, self._read_text)
             except Exception as exc:
                 last_exc = exc
                 wait = self.backoff_factor * (2**attempt)

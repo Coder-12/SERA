@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -31,6 +32,11 @@ from typing import Optional
 import httpx
 
 from sera.configs.config import settings
+from sera.services.arxiv_rate_limiter import (
+    ARXIV_HTTP_LIMITS,
+    is_arxiv_url,
+    send_one,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,40 +172,10 @@ class PDFDownloader:
             logger.debug("Could not remove stale temp file: %s", temp)
 
         timeout = httpx.Timeout(self.timeout_seconds)
-        async with httpx.AsyncClient(
-            timeout=timeout, headers=self._headers, follow_redirects=True
+        async with aclosing(
+            httpx.AsyncClient(timeout=timeout, headers=self._headers, limits=ARXIV_HTTP_LIMITS)
         ) as client:
-            # Stream response to file to avoid OOM
-            async with client.stream("GET", pdf_url) as resp:
-                resp.raise_for_status()
-
-                # If content-length header exists, enforce max size early
-                content_length = resp.headers.get("Content-Length")
-                if content_length is not None:
-                    try:
-                        cl = int(content_length)
-                        if cl > self._max_bytes:
-                            raise DownloadError(
-                                f"Content-Length {cl} exceeds max allowed {self._max_bytes} bytes"
-                            )
-                    except ValueError:
-                        pass  # non-integer header, ignore
-
-                bytes_written = 0
-                # Write to temp file
-                with temp.open("wb") as fh:
-                    async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
-                        if not chunk:
-                            continue
-                        fh.write(chunk)
-                        bytes_written += len(chunk)
-                        if bytes_written > self._max_bytes:
-                            # Abort and cleanup
-                            fh.flush()
-                            temp.unlink(missing_ok=True)
-                            raise DownloadError(
-                                f"Downloaded data exceeded {self.max_size_mb} MB limit"
-                            )
+            bytes_written = await self._follow_pdf_redirects(client, pdf_url, temp)
 
         # Basic validation: must start with %PDF
         try:
@@ -223,3 +199,49 @@ class PDFDownloader:
             raise DownloadError("Failed to move temporary PDF to final location") from exc
 
         return target
+
+    async def _follow_pdf_redirects(self, client: httpx.AsyncClient, url: str, temp: Path) -> int:
+        async def consume(response: httpx.Response) -> httpx.Request | int:
+            if response.next_request is not None:
+                # Retain HTTPX's redirect construction, including cookies and headers.
+                await response.aread()
+                return response.next_request
+            return await self._write_response(response, temp)
+
+        request = client.build_request("GET", url)
+        for _ in range(client.max_redirects + 1):
+            result = await send_one(client, request, consume, metered=is_arxiv_url(request.url))
+            if isinstance(result, int):
+                return result
+            request = result
+        raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+
+    async def _write_response(self, resp: httpx.Response, temp: Path) -> int:
+        resp.raise_for_status()
+
+        # If content-length header exists, enforce max size early
+        content_length = resp.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                cl = int(content_length)
+                if cl > self._max_bytes:
+                    raise DownloadError(
+                        f"Content-Length {cl} exceeds max allowed {self._max_bytes} bytes"
+                    )
+            except ValueError:
+                pass  # non-integer header, ignore
+
+        bytes_written = 0
+        # Write to temp file
+        with temp.open("wb") as fh:
+            async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                bytes_written += len(chunk)
+                if bytes_written > self._max_bytes:
+                    # Abort and cleanup
+                    fh.flush()
+                    temp.unlink(missing_ok=True)
+                    raise DownloadError(f"Downloaded data exceeded {self.max_size_mb} MB limit")
+        return bytes_written

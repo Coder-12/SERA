@@ -18,7 +18,8 @@ Built means implementation exists, not that production reliability or performanc
 | Vector adapters and SQLite metadata | Built | Chroma and JSON adapters; SQLite WAL, foreign keys and explicit per-operation transactions |
 | API health endpoint | Built | FastAPI `/health` only; not a research endpoint |
 | Corpus integrity and embedding reliability | In progress | F1 stores new chunk text. F2 recovers pending ingestion. F3 rejects failed or malformed embeddings. F4 removes the obsolete OpenAI embedding backend. F5 enforces collection embedding manifests. Historical vectors have unknown provenance. |
-| Global arXiv rate limiter and ingestion benchmark | In progress | Required foundation work; no verified throughput or latency claims |
+| Global arXiv rate limiter | Built | Metadata and arXiv PDF requests share one active attempt and a minimum three-second start interval |
+| Ingestion benchmark | Pending | No verified throughput or latency measurements |
 | Research query path and LLM orchestration | Planned | Evidence retrieval, planner, code executor, critic, synthesis and checkpoint/resume |
 | Memory, on-demand ingestion and sandboxed code execution | Planned | Agent-level tools and isolated memory |
 | Evaluation, observability, optimization and deployment | Planned | Calibrated evaluation, fault-tolerance testing and measured results |
@@ -65,7 +66,7 @@ The following example ingests one result using the JSON vector store. Use only d
 sera-ingest-query --query "state space models" --max-results 1 --adapter simple
 ```
 
-The ingestion command contacts arXiv, downloads a PDF, and may download the local embedding model on first use. A global arXiv rate limiter is not yet implemented; avoid bulk ingestion until the foundation repairs are complete.
+The ingestion command contacts arXiv, downloads a PDF, and may download the local embedding model on first use. The shared arXiv limiter spaces applicable requests by at least three seconds and allows one active request per SERA process and event loop. Operators must coordinate traffic across their machines and processes.
 
 The default embedding backend is local Sentence Transformers. Set `EMBED_BACKEND=shim` only for tests that need deterministic synthetic vectors. Embedding failures and malformed vectors stop ingestion before vector insertion. Future LLM provider selection is governed separately under D3. Local ingestion pins the verified MiniLM revision. Use a separate storage pair for a different embedding space, including the test shim.
 
